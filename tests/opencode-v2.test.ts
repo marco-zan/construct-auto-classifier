@@ -1,4 +1,5 @@
 import { describe, it, expect } from "bun:test";
+import { existsSync } from "node:fs";
 import { AutoClassifier } from "../src/index.js";
 import { StateManager } from "../src/state/state-manager.js";
 import { createOpenCodeV2Plugin, v2FileTargets } from "../src/adapters/opencode-v2.js";
@@ -423,14 +424,17 @@ describe("argument validation before the model", () => {
 });
 
 describe("evaluate correlation and monotonicity", () => {
-  it("the execute ACTION is denied directly, even with a correlated source that has no decision", async () => {
+  it("the execute ACTION is native: effect never written, with or without a triple", async () => {
     const h = harness(new FakeLlm([{ allow: true }]));
     const exec = h.evalOf("c1", "allow", "execute");
     await h.evaluate(exec);
-    expect(exec.effect).toBe("deny"); // before hook skipped => unreviewed => deny
-    const orphan: any = { sessionID: "ses_1", action: "execute", resources: [], effect: "allow" };
+    expect(exec.effect).toBe("allow"); // untouched: native permissions own execute
+    const execAsk = h.evalOf("c1", "ask", "execute");
+    await h.evaluate(execAsk);
+    expect(execAsk.effect).toBe("ask");
+    const orphan: any = { sessionID: "ses_1", action: "execute", resources: [], effect: "deny" };
     await h.evaluate(orphan);
-    expect(orphan.effect).toBe("deny");
+    expect(orphan.effect).toBe("deny"); // never raised, never touched
   });
 
   it("never ask->allow: allowed calls leave ask and deny effects untouched", async () => {
@@ -567,13 +571,22 @@ describe("escalation mechanics (core)", () => {
 });
 
 describe("gates, shapes, and limits", () => {
-  it("Code Mode execute is refused pre-model; missing args fail closed", async () => {
-    const h = harness(new FakeLlm([{ allow: true }]));
-    await expect(h.before({ tool: "execute", sessionID: "s", messageID: "m", id: "c1", input: { code: "return 1" } })).rejects.toThrow(/Code Mode/);
+  it("execute runs unclassified (no model, no code logged); missing args still fail closed", async () => {
+    const tele = `${tmpStateDir()}/tele.jsonl`;
+    const rec: any[] = [];
+    const stub = {
+      evaluate: async (c: string) => { rec.push(c); return { decision: "allow", consecutiveCount: 0, escalated: false }; },
+      evaluateFileOp: async () => { rec.push("file"); return { decision: "allow", consecutiveCount: 0, escalated: false }; },
+      getConfig: () => ({ policy: { headless: false }, telemetry: { enabled: true, path: tele } }),
+    } as unknown as AutoClassifier;
+    const h = harness(new FakeLlm(), {}, {}, undefined, stub);
+    await h.before({ tool: "execute", sessionID: "s", messageID: "m", id: "c1", input: { code: "CODE_SENTINEL_do_not_log" } });
+    expect(rec.length).toBe(0);
+    expect(existsSync(tele)).toBe(false); // execute path writes no telemetry (no code, no source)
     await expect(h.shell("c1", undefined)).rejects.toThrow(/no command/);
     await expect(h.before({ tool: "write", sessionID: "s", messageID: "m", id: "c2", input: { content: "x" } })).rejects.toThrow(/no path\/filePath/);
     await expect(h.before({ tool: "patch", sessionID: "s", messageID: "m", id: "c3", input: {} })).rejects.toThrow(/no patch text/);
-    expect(h.llm.calls.length).toBe(0);
+    expect(rec.length).toBe(0);
   });
 
   it("missing/empty ids fail closed; unknown dir fails closed; moved dir used fresh", async () => {
@@ -630,6 +643,105 @@ describe("gates, shapes, and limits", () => {
     const h2 = harness(new FakeLlm([{ allow: false }]));
     await h2.before({ tool: "webfetch", sessionID: "s", messageID: "m", id: "c1", input: {} });
     expect(h2.llm.calls.length).toBe(0);
+  });
+});
+
+describe("Code Mode nested exemption (user-accepted gap; exact-triple pass-through only)", () => {
+  const execLiveStart = (h: ReturnType<typeof harness>, id = "cX", sessionID = "ses_1", messageID = "msg_1") =>
+    h.before({ tool: "execute", sessionID, messageID, id, input: { code: "const hidden = 1; return hidden" } });
+  const nested = (effect: "allow" | "ask" | "deny", id = "cX", sessionID = "ses_1", messageID = "msg_1", action = "shell") =>
+    ({ sessionID, action, resources: ["x"], source: { type: "tool", messageID, id }, effect });
+
+  it("unreviewed gated action on the live execute triple passes through UNCHANGED", async () => {
+    const h = harness(new FakeLlm([{ allow: true }]));
+    await execLiveStart(h);
+    for (const effect of ["allow", "ask"] as const) {
+      const p = nested(effect);
+      await h.evaluate(p);
+      expect(p.effect).toBe(effect); // never rewritten; native stands
+    }
+    const hardDeny = nested("deny");
+    await h.evaluate(hardDeny);
+    expect(hardDeny.effect).toBe("deny"); // never raised
+  });
+
+  it("concurrent DIRECT shell (same message, different id) stays reviewed: unreviewed -> deny", async () => {
+    const h = harness(new FakeLlm([{ allow: true }]));
+    await execLiveStart(h);
+    const direct = nested("allow", "cY"); // sibling call, distinct id
+    await h.evaluate(direct);
+    expect(direct.effect).toBe("deny");
+    const otherSession = nested("allow", "cX", "ses_2"); // same msg/id, other session
+    await h.evaluate(otherSession);
+    expect(otherSession.effect).toBe("deny");
+    const partial: any = { sessionID: "ses_1", action: "shell", resources: [], source: { type: "tool", messageID: "msg_1" }, effect: "allow" };
+    await h.evaluate(partial);
+    expect(partial.effect).toBe("deny"); // no grant by session/message alone
+  });
+
+  it("nested after never clears the parent; parent's own execute.after does", async () => {
+    const h = harness(new FakeLlm([{ allow: true }]));
+    await execLiveStart(h);
+    await h.after({ tool: "probe_tick", sessionID: "ses_1", messageID: "msg_1", id: "cX", input: {}, status: "completed" });
+    const stillNested = nested("ask");
+    await h.evaluate(stillNested);
+    expect(stillNested.effect).toBe("ask"); // parent registration survived nested after
+    await h.after({ tool: "execute", sessionID: "ses_1", messageID: "msg_1", id: "cX", input: {}, status: "completed" });
+    const afterParent = nested("allow");
+    await h.evaluate(afterParent);
+    expect(afterParent.effect).toBe("deny"); // parent done: fail closed again
+  });
+
+  it("a reviewed denial on the same triple always wins over pass-through", async () => {
+    const h = harness(new FakeLlm([{ allow: false, reason: "nope" }]));
+    await expect(h.shell("cZ", "rm -rf /var/log/audit")).rejects.toThrow(/nope/);
+    await execLiveStart(h, "cZ"); // (synthetic) execute registered under the denied call's triple
+    const p = nested("allow", "cZ");
+    await h.evaluate(p);
+    expect(p.effect).toBe("deny"); // reviewed deny preserved
+  });
+
+  it("TTL lapse restores fail-closed; teardown clears registrations", async () => {
+    const h = harness(new FakeLlm([{ allow: true }]), {}, {}, { executeTtlMs: 5 });
+    await execLiveStart(h);
+    await new Promise((r) => setTimeout(r, 25));
+    const p = nested("allow");
+    await h.evaluate(p);
+    expect(p.effect).toBe("deny");
+    await execLiveStart(h, "cW");
+    const cleanup = await h.ready;
+    await cleanup();
+    const q = nested("allow", "cW");
+    await h.evaluate(q);
+    expect(q.effect).toBe("deny");
+  });
+
+  it("cap evicts the OLDEST registration only; eviction is conservative (deny)", async () => {
+    const h = harness(new FakeLlm([{ allow: true }]), {}, {}, { executeCap: 1 });
+    await execLiveStart(h, "cA");
+    await execLiveStart(h, "cB");
+    const evicted = nested("allow", "cA");
+    await h.evaluate(evicted);
+    expect(evicted.effect).toBe("deny");
+    const kept = nested("ask", "cB");
+    await h.evaluate(kept);
+    expect(kept.effect).toBe("ask");
+  });
+
+  it("a guessed escalation nonce stays denied while an execute is live", async () => {
+    const h = harness(nope3());
+    await execLiveStart(h);
+    const spoof: any = { sessionID: "ses_1", action: `${PREFIX}deadbeef`, resources: [], source: { type: "tool", messageID: "msg_1", id: "cX" }, effect: "allow" };
+    await h.evaluate(spoof);
+    expect(spoof.effect).toBe("deny");
+  });
+
+  it("execute before-hook skips gating entirely: uncorrelated gated calls still deny", async () => {
+    const h = harness(new FakeLlm([{ allow: true }]));
+    await execLiveStart(h);
+    const orphan: any = { sessionID: "ses_1", action: "shell", resources: ["rm -rf /"], effect: "allow" };
+    await h.evaluate(orphan);
+    expect(orphan.effect).toBe("deny");
   });
 });
 

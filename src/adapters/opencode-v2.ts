@@ -33,10 +33,11 @@
  *               spoofed nonces all deny. After the assert settles, the call's
  *               recorded decision is refreshed: approval -> allow,
  *               rejection/timeout -> deny.
- *  - UNREVIEWED: gated actions (including `execute`) whose source triple never
- *               went through this plugin's `execute.before`, or carry no full
- *               triple, are DENIED. Auxiliary/non-gated actions are left to
- *               their owners -- no claims about unrelated MCP/custom tools.
+ *  - UNREVIEWED: gated actions whose source triple never went through this
+ *               plugin's `execute.before`, or carry no full triple, are
+ *               DENIED -- EXCEPT the Code Mode exemption below. Auxiliary/
+ *               non-gated actions are left to their owners -- no claims about
+ *               unrelated MCP/custom tools.
  *  - Escalation timeouts (`policy.escalationTimeoutMinutes`) reject ONLY this
  *               gate's own nonce-matched prompt. A timed-out entry leaves the
  *               live-capacity map immediately; late prompts are tracked
@@ -45,9 +46,20 @@
  *               subscription failed), escalations are refused outright: no
  *               silent unbounded prompt.
  *
- * KNOWN LIMITATION (do not claim otherwise): Code Mode nested tool calls are
- * not proven to fire `execute.before`; `execute` is refused in
- * `execute.before` AND denied in `permission.evaluate`.
+ * CODE MODE EXEMPTION (user-accepted coverage gap; verified live on OpenCode
+ * 2.2.6): `execute` runs WITHOUT classification, and its action is left
+ * entirely to native permissions (never written here). Nested tool calls share
+ * the parent execute's EXACT (sessionID, messageID, callID) triple and carry
+ * no distinct ID. So a gated action with no reviewed decision passes through
+ * UNCHANGED (effect never written) iff its full triple matches a live,
+ * unexpired `execute` registration; anything else fails closed as before.
+ * Never exempted by session or message alone; reviewed denials always win.
+ * Registrations are bounded (cap + TTL), cleared on the parent's own
+ * `execute.after` (nested afters sharing the triple never clear them).
+ * Accepted residual gaps: nested calls are unclassified by design; a native
+ * denial of `execute` leaves its triple briefly registered (until after/TTL);
+ * registry eviction or TTL lapse conservatively restores fail-closed deny.
+ * The adapter does not itself log or telemeter the `execute` source.
  */
 import { randomBytes } from "node:crypto";
 import { isAbsolute, join } from "node:path";
@@ -72,10 +84,13 @@ const CODE_MODE_TOOLS = new Set(["execute"]);
 
 const GATED = new Set([...SHELL_TOOLS, ...FILE_TOOLS, ...SEARCH_TOOLS, ...PATCH_TOOLS, ...CODE_MODE_TOOLS]);
 
-/** Permission ACTIONS this gate reviews. Auxiliary actions (external_directory...) stay host-owned. */
-const GATED_ACTIONS = new Set(["shell", "bash", "read", "write", "edit", "multiedit", "patch", "apply_patch", "glob", "grep", "list", "execute"]);
+/** Permission ACTIONS this gate reviews. Auxiliary actions (external_directory...) stay host-owned. `execute` is deliberately NOT here: its native permissions are never touched (Code Mode exemption). */
+const GATED_ACTIONS = new Set(["shell", "bash", "read", "write", "edit", "multiedit", "patch", "apply_patch", "glob", "grep", "list"]);
 
 const ESCALATION_PREFIX = "construct-auto-classifier:escalate:";
+
+const DEFAULT_EXEC_CAP = 64;
+const DEFAULT_EXEC_TTL_MS = 60_000;
 
 const DEFAULT_MAP_CAP = 200;
 const DEFAULT_PENDING_CAP = 64;
@@ -135,14 +150,38 @@ export function v2FileTargets(tool: string, input: Record<string, unknown>): str
 export interface V2Internals {
   /** Test seam: how many escalations may wait at once. At capacity, new escalations are refused. */
   pendingCapacity?: number;
+  /** Test seam: max concurrent live-`execute` registrations (oldest evicted -> its nested gated calls fail closed again). */
+  executeCap?: number;
+  /** Test seam: live-`execute` registration lifetime in ms. Lapse -> its nested gated calls fail closed again. */
+  executeTtlMs?: number;
 }
 
 export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, internals?: V2Internals) {
   let classifier: AutoClassifier | undefined = customClassifier;
   const getClassifier = (): AutoClassifier => (classifier ??= new AutoClassifier());
   const pendingCapacity = internals?.pendingCapacity ?? DEFAULT_PENDING_CAP;
+  const execTtlMs = Math.max(1, internals?.executeTtlMs ?? DEFAULT_EXEC_TTL_MS);
 
   const decisions = new BoundedMap<DecisionOutcome>();
+  /**
+   * LIVE `execute` registrations (Code Mode exemption), keyed by the exact
+   * (sessionID, messageID, callID) triple, valued with an expiry timestamp.
+   * A gated permission with NO reviewed decision passes through unchanged
+   * only while its full triple is live here. Bounded + lazy TTL: eviction or
+   * lapse restores fail-closed deny; entries are removed by the parent's own
+   * `execute.after` (nested afters sharing the triple never touch them).
+   * Eviction is conservative (deny), never a silent fail-open.
+   */
+  const liveExecutes = new BoundedMap<number>(internals?.executeCap ?? DEFAULT_EXEC_CAP);
+  const execLive = (key: string): boolean => {
+    const exp = liveExecutes.get(key);
+    if (exp === undefined) return false;
+    if (exp <= Date.now()) {
+      liveExecutes.delete(key);
+      return false;
+    }
+    return true;
+  };
   /**
    * LIVE escalations keyed by the full (sessionID, messageID, callID) triple.
    * NO eviction; at capacity or on collision a new escalation is refused.
@@ -346,9 +385,19 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
           if (!tool || !GATED.has(tool)) return;
 
           if (CODE_MODE_TOOLS.has(tool)) {
-            throw new GateDeny(
-              `construct-auto-classifier: the ${tool} (Code Mode) tool is blocked: nested tool calls inside it have no proven hook coverage, so the gate cannot see what they run. Run the intended commands directly with the shell tool instead.`,
-            );
+            // Code Mode exemption (user-accepted coverage gap): `execute` is
+            // never classified, never denied here, and native permissions are
+            // untouched. Register its exact triple so gated NESTED permissions
+            // (which inherit this triple, with no ID of their own) can be
+            // recognized as nested -- they pass through only while this entry
+            // is live. Missing IDs -> runs unregistered; any gated call on a
+            // triple-less parent then fails closed, as does anything after
+            // TTL lapse or eviction. NEVER log or copy p.input.code here.
+            const s = typeof p.sessionID === "string" ? p.sessionID : "";
+            const m = typeof p.messageID === "string" ? p.messageID : "";
+            const c = typeof p.id === "string" ? p.id : "";
+            if (s && m && c) liveExecutes.set(callKey(s, m, c), Date.now() + execTtlMs);
+            return;
           }
 
           const sessionID = typeof p.sessionID === "string" ? p.sessionID : "";
@@ -473,6 +522,14 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
           }
           const outcome = decisions.get(callKey(p.sessionID, source.messageID, source.id));
           if (!outcome) {
+            // Code Mode nested exemption: a gated action with NO reviewed
+            // decision whose FULL triple is a live `execute` is a nested call
+            // (2.2.6: nested permission source inherits the parent execute's
+            // exact sessionID/messageID/callID, with no ID of its own). Pass
+            // through UNCHANGED -- effect/message never written, so native
+            // allow/ask/deny stands. Requires the exact triple; session or
+            // message alone never matches. Everything else fails closed.
+            if (execLive(callKey(p.sessionID, source.messageID, source.id))) return;
             p.effect = "deny";
             p.message = "construct-auto-classifier: this gated permission request was never reviewed by the gate (no recorded decision for its call), so it is blocked (fail closed).";
             return;
@@ -493,13 +550,26 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
       };
 
       const after = async (p: any) => {
-        // Free the call's decision once the call itself completed (deny paths
-        // never reach `after`: `before` throws first). Fail-soft: cleanup only.
+        // Cleanup only; fail-soft. Deny paths never reach `after` (`before`
+        // throws first). Nested afters share the parent execute's triple and
+        // MUST NOT clear the parent's live registration or any decision under
+        // that triple; only the parent's OWN execute.after clears them.
         try {
+          const tool = typeof p?.tool === "string" ? p.tool : "";
           const sessionID = typeof p?.sessionID === "string" ? p.sessionID : "";
           const messageID = typeof p?.messageID === "string" ? p.messageID : "";
           const callId = typeof p?.id === "string" ? p.id : "";
-          if (sessionID && messageID && callId) decisions.delete(callKey(sessionID, messageID, callId));
+          if (!sessionID || !messageID || !callId) return;
+          const key = callKey(sessionID, messageID, callId);
+          if (CODE_MODE_TOOLS.has(tool)) {
+            liveExecutes.delete(key);
+            decisions.delete(key);
+          } else if (liveExecutes.get(key) !== undefined) {
+            // Nested after (tool name differs, triple inherited): leave the
+            // parent's state to its own execute.after / TTL.
+          } else {
+            decisions.delete(key);
+          }
         } catch {
           // Cleanup must never break the host.
         }
@@ -605,6 +675,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
         pendingEscalations.clear();
         latePrompts.clear();
         decisions.clear();
+        liveExecutes.clear();
         await disposeAll();
         // Do NOT await the event loop: a non-cooperative host may never close
         // the stream. The abort signal asks it to stop; the loop body only
