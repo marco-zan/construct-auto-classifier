@@ -394,7 +394,18 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
 
   const maxFileChars = fileConfig.llm?.maxFileChars ?? 2000;
 
-  const trustLandedScripts = fileConfig.policy?.trustLandedScripts ?? true;
+  // Deprecated and inert: landed-script trust no longer lets any script skip
+  // the model. Byte-identity to a branch reviews bytes, not a run -- the
+  // arguments, interpreter and context around those bytes were never on the
+  // branch -- so every script run now reaches the model with its capped
+  // content and provenance. The value is forced false; a legacy `true` only
+  // earns a warning.
+  const trustLandedScripts = false;
+  if (fileConfig.policy?.trustLandedScripts === true) {
+    const msg = "policy.trustLandedScripts is deprecated and ignored: landed scripts always go to the model with their content and provenance";
+    console.error(`[auto-classifier] Warning: ${msg}`);
+    log(msg);
+  }
 
   const escalationTimeoutMinutes =
     (process.env.AUTO_CLASSIFIER_TIMEOUT_MINUTES ? parseInt(process.env.AUTO_CLASSIFIER_TIMEOUT_MINUTES, 10) : 0) ||
@@ -414,12 +425,18 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
   ];
 
   const fastAllow = fileConfig.rules?.fastAllow || [
-    "^\\s*(?:\\$[a-zA-Z0-9_]+\\s*=\\s*)?(?:Get-ChildItem|Get-Content|Get-Item|Get-Process|Get-Service|Select-String|Test-Path|Format-List|Format-Table|ConvertFrom-Json|ConvertTo-Json)\\b",
     // Every rule names the verbs it vouches for. Most are reads; the local
     // git writes (add, commit) and a plain push to a non-trunk branch are the
     // exceptions, and the upload check has already vetted a push's remote. A
     // blanket `\b` after a tool name would vouch for every verb it has,
     // including its deletes and merges.
+    // PowerShell: only cmdlets that touch no file. The file-reading and
+    // -searching ones (Get-ChildItem, Get-Content, Get-Item, Select-String,
+    // Test-Path) are gone: fast-allowing them let any agent pull secrets off
+    // disk -- ~/.ssh keys, credentials, another user's home -- with no model
+    // ever seeing the read. Process/service inspection and pure data
+    // formatting read no paths.
+    "^\\s*(?:\\$[a-zA-Z0-9_]+\\s*=\\s*)?(?:Get-Process|Get-Service|Format-List|Format-Table|ConvertFrom-Json|ConvertTo-Json)\\b",
     "^\\s*git\\s+(?:-c\\s+[^;&|]+?\\s+)*(?:status|diff|log|show|grep|rev-parse|ls-files|cherry|merge-base|commit|add)\\b",
     "^\\s*git\\s+worktree\\s+list\\b",
     // git branch is read-only ONLY in these exact list-shaped forms -- no
@@ -440,10 +457,10 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
     "^\\s*ls(\\s+-[a-zA-Z0-9]+)*(\\s+[^\\s;&|]+)?$",
     "^\\s*pwd$",
     "^\\s*whoami$",
-    "^\\s*cargo\\s+(check|clippy)$",
-    "^\\s*(?:python3?\\s+-m\\s+)?pytest(\\s+[^;&|]+)?$",
-    "^\\s*npm\\s+test\\b",
-    "^\\s*rg\\b",
+    // Test runners (npm test, pytest, cargo check/clippy) are absent: they
+    // execute whatever the repository says, and the repository is exactly
+    // what the gate must not vouch for. `rg` is absent too: it reads any path
+    // named, and `--pre` runs a program on every file. All go to the model.
   ];
 
   const scratchWriteRoots = fileConfig.rules?.scratchWriteRoots || ["/tmp/"];

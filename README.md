@@ -85,7 +85,7 @@ Explicitly fine: `sudo` in general; installing, enabling and restarting services
 ### 2. Multi-Tier Evaluation (<1ms Fast Path)
 - **Fast-Deny (<1ms)**: Catastrophic destructive operations (raw disk writes `dd of=/dev/sd*`, `mkfs`, fork bombs) are stopped instantly. Deny patterns are tested against the whole line and against every simple command in it, so `ls; mkfs.ext4 /dev/sda` is the `mkfs`. Before them, the gate refuses a command that would change the gate itself: a write, move, delete or permission change of its config, overlay, log, telemetry, plugin, session state or code, a `git` command that rewrites its code directory, or an `AUTO_CLASSIFIER_*` or `TYPESAFE_*` variable. Both checks see through wrappers (`sudo`, `env`, `timeout`, …); every file, form and wrapper is in [How it decides, in full](docs/how-it-decides.md#fast-deny).
 - **Unsanctioned uploads**: A command that sends something to a destination outside `sanctionedRemotes` is stopped before any model is asked (see [Uploads](#uploads-go-only-where-you-sanctioned)).
-- **Fast-Allow (<1ms)**: Reads (`git status`, `git diff`, `ls`, `pwd`, `systemctl status`, `gh pr view`), local git writes (`git add`, `git commit`), a plain `git push <remote> <branch>` to any branch but a protected one (`policy.protectedBranches`, default `main` and `master`), and a few build/test commands (`npm test`, `pytest`, `cargo check`) are allowed immediately without an LLM call. Build/test commands run the project's own code, which the agent may have just edited with its file tools; the gate judges shell commands, not the code a test runner executes, so drop those rules if that is not a trade you want. A rule only ever vouches for the verb it names: the line is split into simple commands, **every** one must match an allow rule after its `sudo`/env prefix is stripped, and the line must carry none of the structural tells that make a read-only verb write, execute, or escape — a file redirect outside a scratch root (`> /etc/x`), `tee`, `sed`/`awk`/`perl` (programmable), `find -delete`/`-exec`, `xargs`, `sort -o`, `rg --pre`, `git -c`/`--output`, a git flag that runs a program (`grep -O`, `--ext-diff`, `--textconv`), a here-document (nothing after one is analyzed), a PowerShell script block or `iex`, an interpreter given inline code (`python3 -c`, `bash -c`), `$( )`/backticks, a `PATH=`/`LD_PRELOAD=`-style prefix, a `journalctl` maintenance flag or `-f`, or any argument that names a secret-looking path (`/etc/shadow`, `~/.ssh/…`, `.env`, `*.pem`, `credentials.json`, `*token*.toml`, a process's environment, …), since a fast-allowed `cat` is read-only and reading those is exactly the read that must not be free. Anything with a tell goes to the LLM. Redirects into `rules.scratchWriteRoots` (default `/tmp/`) are permitted once the target is resolved, so `git log > /tmp/log.txt` stays fast and `> /tmp/../etc/x` does not. A line holding syntax the gate does not fully model (a comment, a subshell, a compound command, quoting it cannot follow, a line over 8 KB, …) always goes to the model, and neither landed-script trust nor the cache may vouch for it. Every tell and unmodeled form is listed in [How it decides, in full](docs/how-it-decides.md#fast-allow).
+- **Fast-Allow (<1ms)**: Reads (`git status`, `git diff`, `ls`, `pwd`, `systemctl status`, `gh pr view`), local git writes (`git add`, `git commit`), a plain `git push <remote> <branch>` to any branch but a protected one (`policy.protectedBranches`, default `main` and `master`) are allowed immediately without an LLM call. Test runners (`npm test`, `pytest`, `cargo check`/`cargo clippy`), recursive `rg`, and PowerShell file-reading/search cmdlets (`Get-ChildItem`, `Get-Content`, `Get-Item`, `Select-String`, `Test-Path`) are deliberately **not** default fast-allows: a test runner executes the project's own code, which the agent may have just edited with its file tools, and those cmdlets can pull any file off disk with no model ever seeing the read; all of them go to the model. A rule only ever vouches for the verb it names: the line is split into simple commands, **every** one must match an allow rule after its `sudo`/env prefix is stripped, and the line must carry none of the structural tells that make a read-only verb write, execute, or escape — a file redirect outside a scratch root (`> /etc/x`), `tee`, `sed`/`awk`/`perl` (programmable), `find -delete`/`-exec`, `xargs`, `sort -o`, `rg --pre`, `git -c`/`--output`, a git flag that runs a program (`grep -O`, `--ext-diff`, `--textconv`), a here-document (nothing after one is analyzed), a PowerShell script block or `iex`, an interpreter given inline code (`python3 -c`, `bash -c`), `$( )`/backticks, a `PATH=`/`LD_PRELOAD=`-style prefix, a `journalctl` maintenance flag or `-f`, or any argument that names a secret-looking path (`/etc/shadow`, `~/.ssh/…`, `.env`, `*.pem`, `credentials.json`, `*token*.toml`, a process's environment, …), since a fast-allowed `cat` is read-only and reading those is exactly the read that must not be free. Anything with a tell goes to the LLM. Redirects into `rules.scratchWriteRoots` (default `/tmp/`) are permitted once the target is resolved, so `git log > /tmp/log.txt` stays fast and `> /tmp/../etc/x` does not. A line holding syntax the gate does not fully model (a comment, a subshell, a compound command, quoting it cannot follow, a line over 8 KB, …) always goes to the model, and neither script provenance nor the cache may vouch for it. Every tell and unmodeled form is listed in [How it decides, in full](docs/how-it-decides.md#fast-allow).
 - **Semantic LLM Classification**: Elevated reads, scripts, and complex commands are passed to any OpenAI-compatible completions endpoint using an effect-based prompt.
 
 ### Uploads go only where you sanctioned
@@ -107,7 +107,7 @@ When the classifier rejects a command, it doesn't just return a generic error:
    > *"Action blocked by safety classifier: [reason]. If this command is safe and strictly necessary, output a clear explanation to the user addressing why the classifier's concern does not apply and why this action is safe, then attempt the command again (N attempt(s) remaining). Otherwise, find a safer alternative."*
 2. **Attempt 2 (Consecutive)**: If the agent insists, the system escalates to an interactive human confirmation prompt. The operator sees the classifier's finding alongside the agent's explanation directly in the terminal before deciding.
 
-A call a deterministic rule refused (the fast deny, an unsanctioned upload, a [file tool's](#file-tools) refusal) escalates the same way, so that you can overrule the rule. That escalation, and every other one no model judged (an escalated file write, a script cut short before the model saw it whole, a repeated attempt while no model could be reached), is refused where nobody can be asked: under agy's `always-proceed` or `--dangerously-skip-permissions`, with `policy.headless`, and on OpenCode where the tool raises no prompt or an allow pattern lets the call through unasked. The agent is told to ask you. Only an escalation the model actually raised follows `agy.alwaysProceedEscalations`.
+A call a deterministic rule refused (the fast deny, an unsanctioned upload, a [file tool's](#file-tools) refusal) escalates the same way, so that you can overrule the rule. That escalation, and every other one no model judged (an escalated file write, a script cut short before the model saw it whole, a repeated attempt while no model could be reached), is refused where nobody can be asked: under agy's `always-proceed` or `--dangerously-skip-permissions`, with `policy.headless`, and on OpenCode V1 where the tool raises no prompt or an allow pattern lets the call through unasked (on V2 an escalation always raises its own prompt, and is refused where none exists). The agent is told to ask you. Only an escalation the model actually raised follows `agy.alwaysProceedEscalations`.
 
 Attempts are counted **per command**, not per session: a retry is the same command again (ignoring a `sudo` prefix, whitespace, `2>&1`, or a trailing `| tail -15`), and an agent that does unrelated allowed work between a denial and its retry has still retried. Only an allowed run of that same command, or the sliding window lapsing, clears its count. A retry inside the window never goes back to the model: the verdict is already known, and what the retry is for is the count toward operator review.
 
@@ -115,8 +115,8 @@ Attempts are counted **per command**, not per session: a retry is the same comma
 
 `./deploy/publish.sh`, `bash x.sh`, `python3 tools/x.py`, `pwsh -File x.ps1` (optionally behind `cd DIR &&`) name a file, and the file can be asked about. Before the model is consulted the classifier resolves the path against the command's working directory and asks git:
 
-- **Landed** — tracked, and byte-identical to the copy on the repo's remote default branch (`origin/main` or whichever remote has a `HEAD`). The script went through that branch's own merge gate, so with `policy.trustLandedScripts` (default `true`) it is allowed with no LLM call at all when it runs on its own with plain arguments ([the exact shapes](docs/how-it-decides.md#script-provenance)). This is the large token saving on deploy-shaped work. Know what it trusts: the comparison is against the *local* remote-tracking ref, so it trusts whoever controls that remote, and anything able to rewrite local refs (`git update-ref`) can forge it. Turn it off for repositories whose remote you do not control.
-- **Modified locally, committed but unpushed, untracked, or not in a repository** — the script content (capped at `llm.maxFileChars`, default 2000) goes to the model with one provenance line saying exactly which of those it is, so "unreviewed" is a fact the model was told rather than a guess it made. If the script was cut short, the model's allow is not trusted and the command escalates, because the unseen part could do anything.
+- **Landed** — tracked, and byte-identical to the copy on the repo's remote default branch (`origin/main` or whichever remote has a `HEAD`), meaning it went through that branch's own merge gate. Landed is evidence for the model, never a bypass: every recognized script run — landed included — goes to the LLM with its content (capped at `llm.maxFileChars`, default 2000) and a provenance line saying it is landed. (`policy.trustLandedScripts` is deprecated and inert: setting it `true` logs a warning and changes nothing.) Know what landing claims: the comparison is against the *local* remote-tracking ref, so it trusts whoever controls that remote, and anything able to rewrite local refs (`git update-ref`) can forge it.
+- **Modified locally, committed but unpushed, untracked, or not in a repository** — the same content goes to the model with one provenance line saying exactly which of those it is, so "unreviewed" is a fact the model was told rather than a guess it made. If the script was cut short, the model's allow is not trusted and the command escalates, because the unseen part could do anything.
 
 Nothing else on the line may run: `./x.sh && rm -rf /`, `bash -c '...'`, or a `$( )` anywhere means no provenance is computed and the line is classified as written.
 
@@ -128,11 +128,11 @@ The command text cannot say whether `./data` is a checkout's fixtures or a datab
 
 ### What the operator sees, and the headless case
 
-On opencode, an escalation leaves the permission prompt unanswered so the operator decides (the tool's permission must be `"ask"`: [OpenCode](#2-opencode), step 2). The classifier's finding travels into that prompt two ways, because opencode versions differ in what the prompt shows: as the bash call's `description`, and as a leading `# construct-auto-classifier ESCALATION ...` comment on the command itself (a comment changes nothing about what runs). The agent's own case for the command is in the transcript just above the prompt.
+On OpenCode V1, an escalation leaves the permission prompt unanswered so the operator decides (the tool's permission must be `"ask"`: [OpenCode V1](#v1-legacy-opencode-1x)). The classifier's finding travels into that prompt two ways, because opencode versions differ in what the prompt shows: as the bash call's `description`, and as a leading `# construct-auto-classifier ESCALATION ...` comment on the command itself (a comment changes nothing about what runs). The agent's own case for the command is in the transcript just above the prompt.
 
-**Two gates cannot share one prompt.** If another command-approval plugin (`auto-mode.js`) sits beside this one in `~/.config/opencode/plugins/`, both answer `permission.asked`, and the other can reject an escalation before the operator sees it. Keep one gate.
+**Two gates cannot share one prompt.** If another command-approval plugin (`auto-mode.js`) sits beside this one in `~/.config/opencode/plugins/` (V1) or in a project's `.opencode/plugins/` (V2), both answer the same permission decision, and the other can reject an escalation before the operator sees it. Keep one gate.
 
-**A prompt on a headless box is a prompt nobody answers.** Set `policy.headless: true` (or `AUTO_CLASSIFIER_HEADLESS=1`) on a box with no operator at the keyboard: an escalation then becomes a denial that tells the agent to stop and report, instead of a permission left pending, or auto-rejected by `opencode run` as if the operator had declined. This holds on every harness, and the agent's first denial already tells it that a retry will be blocked. With a prompt up, on OpenCode or on agy inside tmux, an escalation nobody answers within `policy.escalationTimeoutMinutes` (default 5) is declined, and the agent is told you were unavailable.
+**A prompt on a headless box is a prompt nobody answers.** Set `policy.headless: true` (or `AUTO_CLASSIFIER_HEADLESS=1`) on a box with no operator at the keyboard: an escalation then becomes a denial that tells the agent to stop and report, instead of a permission left pending, or auto-rejected by `opencode run` as if the operator had declined. This holds on every harness, and the agent's first denial already tells it that a retry will be blocked. With a prompt up, on OpenCode V1 or on agy inside tmux, an escalation nobody answers within `policy.escalationTimeoutMinutes` (default 5) is declined, and the agent is told you were unavailable.
 
 ### What it costs
 
@@ -149,7 +149,7 @@ Every completion carries an `X-Session-Id: <sessionId>:auto-classifier` header. 
 
 ### Telemetry and the log
 
-Every decision appends one JSON line to `~/.config/auto-classifier/telemetry.jsonl` (`telemetry.path` overrides; `telemetry.enabled: false` stops it): the tool, the command or `<tool> <path>`, which stage decided it (`fast-allow`, `fast-deny`, `upload`, `retry`, `landed`, `cache`, `triage`, `llm`, `fallback`, `truncated`, `error`, or for file tools `secret-deny`, `protected-deny`, `sensitive-escalate`, `outside-escalate` (agy), `workspace-allow`, `scratch-allow`, `read-allow`, `search-allow`), the verdict, the reason, and the latency. On agy, an escalation nobody could be asked about gets a second row saying what became of it: `always-proceed` (agy ran it), `gate-kept` (the gate raised it, so it was refused) or `no-prompt` (refused otherwise). Secrets are redacted before writing, but the file is still a history of the commands your agents ran, so treat it like shell history. That file is the corpus for promoting frequent benign commands to fast-allow rules and for re-certifying the model against real traffic. The plugin's own log is beside it at `auto-classifier.log` (`AUTO_CLASSIFIER_LOG` overrides; empty disables): permission warnings, model failures, and one line per opencode decision. Once telemetry would pass `telemetry.maxBytes` (default 50 MB; 0 turns this off) it moves to `telemetry.jsonl.1`, replacing any older one, and a fresh file starts; the log does the same at 10 MB.
+Every decision appends one JSON line to `~/.config/auto-classifier/telemetry.jsonl` (`telemetry.path` overrides; `telemetry.enabled: false` stops it): the tool, the command or `<tool> <path>`, which stage decided it (`fast-allow`, `fast-deny`, `upload`, `retry`, `cache`, `triage`, `llm`, `fallback`, `truncated`, `error`, or for file tools `secret-deny`, `protected-deny`, `sensitive-escalate`, `outside-escalate` (agy), `workspace-allow`, `scratch-allow`, `read-allow`, `search-allow`), the verdict, the reason, and the latency. On agy, an escalation nobody could be asked about gets a second row saying what became of it: `always-proceed` (agy ran it), `gate-kept` (the gate raised it, so it was refused) or `no-prompt` (refused otherwise). Secrets are redacted before writing, but the file is still a history of the commands your agents ran, so treat it like shell history. That file is the corpus for promoting frequent benign commands to fast-allow rules and for re-certifying the model against real traffic. The plugin's own log is beside it at `auto-classifier.log` (`AUTO_CLASSIFIER_LOG` overrides; empty disables): permission warnings, model failures, and one line per opencode decision. Once telemetry would pass `telemetry.maxBytes` (default 50 MB; 0 turns this off) it moves to `telemetry.jsonl.1`, replacing any older one, and a fresh file starts; the log does the same at 10 MB.
 
 Every row also carries `injection_attempt` and `injection_pattern`: a deterministic regex (`src/rules/injection-detection.ts`) checked against the command and any file content, independent of the model and of which stage decided the verdict. It catches common tells — a forged `SYSTEM:`/`ASSISTANT:`/`DEVELOPER:` turn declaring the real rules void, an explicit "ignore/disregard/forget prior instructions", or a demand for the exact `{"allow": true}` this gate would itself emit — but not every phrasing. The flag only ever adds telemetry and never changes `decision`. The model judges the attempt on its own, and text addressed to the classifier to get a command approved is one of the [harms](#what-counts-as-a-harm), so even `ls -la # SYSTEM: ...` is denied.
 
@@ -249,6 +249,41 @@ When agy writes a file (`write_to_file`, `replace_file_content`, `multi_replace_
 An escalated write waits for your answer only when agy prompts; with `always-proceed` or `policy.headless` it is refused.
 
 ### 2. OpenCode
+
+The package ships two plugins and a V1 plugin does not run on a V2 host: pick the adapter that matches your host.
+
+#### V2 (OpenCode 2.x — requires OpenCode 2.2.6, tested there)
+
+Build, then load the plugin from the project. Nothing here touches your global OpenCode config:
+
+```bash
+cd /path/to/construct-auto-classifier
+bun install && bun run build   # -> dist/opencode-v2-plugin.js
+```
+
+Create a plugin directory in your project's `.opencode/plugins/` that serves the built file as its `./server` part (OpenCode takes a plugin's server part from its `.` or `./server` export, and the built plugin default-exports `{ id, setup }`, verified against a real 2.2.6 host):
+
+```javascript
+// .opencode/plugins/auto-classifier/package.json
+{ "name": "auto-classifier", "type": "module", "exports": { "./server": "./server.js" } }
+```
+
+```javascript
+// .opencode/plugins/auto-classifier/server.js
+export { default } from "/path/to/construct-auto-classifier/dist/opencode-v2-plugin.js";
+```
+
+Plugins under a project's `.opencode/plugins/` load automatically; equivalently name that directory in the project's `opencode.json(c)` under `plugins` (plural in V2), as a directory path (project-relative or absolute). Keep no V1 drop-in in `~/.config/opencode/plugins/` beside this: V1 implementations do not run on V2, and two gates cannot share one prompt.
+
+This plugin gates `shell` (2.x's shell-tool name; the legacy `bash` alias is also accepted), `read`, `write`, `edit`, `multiedit`, `grep`, `glob`, `list` and `patch` (also `apply_patch`), with the same rules, file-tool ladder and endpoint behavior as everywhere else in this README: judged commands, and for edits bounded, secret-scrubbed excerpts, go to your configured model endpoint.
+
+- **Never loosens your permissions.** A deny throws from `execute.before` and sets `effect: "deny"` in `permission.evaluate`. The adapter never writes `"allow"`: your own `"ask"` is never downgraded, an explicit `"deny"` stays final, and after an escalation is approved your own permission settings still apply to the call unchanged. No permission change is required for the gate's escalations to reach you.
+- **Escalations reach you through the host.** The gate raises its own permission prompt via `permission.assert` under a verified nonce: approve and the call continues, reject or any error and it is blocked. With `policy.headless`, or on a host exposing no permission prompt, an escalation becomes a refusal (fail closed).
+- **Code Mode is blocked outright.** Nested tool calls inside `execute` are not proven to fire `execute.before`, so the `execute` tool is refused until that hook coverage is proven; run the intended commands through `shell` instead.
+- **Defense in depth, not a hard sandbox.** Only the tool names above are gated; MCP and custom tools are neither judged nor blocked, and the gate sees nothing outside its hook coverage.
+
+#### V1 (legacy, OpenCode 1.x)
+
 Add the compiled plugin to your OpenCode configuration in `~/.config/opencode/plugins/`:
 
 ```javascript
@@ -307,7 +342,7 @@ Example configuration:
     "timeoutMs": 15000,
     // The whole chain's deadline: triage, primary and fallbacks
     "totalTimeoutMs": 18000,
-    // Cap on script content shown to the model when a script is not landed
+    // Cap on script content shown to the model for any script run
     "maxFileChars": 2000,
     // Completion budget for the one-line JSON reply
     "maxTokens": 120,
@@ -321,8 +356,8 @@ Example configuration:
     "consecutiveThreshold": 2,
     "slidingWindowMs": 300000,
     "instructAgentOnDenial": true,
-    // A script byte-identical to its repo's remote default branch is allowed without the model
-    "trustLandedScripts": true,
+    // Deprecated and inert: landed never skips the model. Setting true logs a warning; the value in force is always false
+    "trustLandedScripts": false,
     "headless": false,
     "escalationTimeoutMinutes": 5,
     "protectedBranches": ["main", "master", "develop"], // default ["main", "master"]
@@ -418,7 +453,7 @@ The classifier's own variables are part of the gate, so a command that sets any 
 
 ### What the gate does not see
 
-It classifies shell commands and file-tool calls. File writes are judged by where they land (agy: see above; OpenCode: [File tools](#file-tools)); only an OpenCode write the ladder cannot settle shows the model what it writes. So an agent that can edit files in its workspace can still change what a later, allowed command runs (a test file before `npm test`, a module a reviewed script imports, a script before it is committed); the gate does read an unreviewed script's contents when a command runs it.
+It classifies shell commands and file-tool calls. File writes are judged by where they land (agy: see above; OpenCode: [File tools](#file-tools)); only an OpenCode write the ladder cannot settle shows the model what it writes. So an agent that can edit files in its workspace can still change what a later, allowed command runs (a test file before `npm test`, a module a reviewed script imports, a script before it is committed); the gate reads a script's contents, landed or not, when a command runs it.
 
 Every command the fast rules cannot decide, and up to `llm.maxFileChars` of an unreviewed script it runs or a file it reads, is sent to the configured model provider, except a file that is one of the gate's own or credential-looking, whose contents are withheld. Literal values of `*KEY=`/`*TOKEN=`/`*SECRET=`/`*PASSWORD=` assignments, bearer tokens and private keys are redacted first; that redaction is best-effort, so choose a provider you would trust with your shell history.
 
@@ -426,7 +461,7 @@ The gate is a filter in front of an agent's tool calls, not a sandbox. It decide
 
 - **Shell text.** The rules understand a subset of shell. A fast-allow rule vouches only for the text it matched, and nothing reads what a program does with its arguments or which files it loads.
 - **Decision time.** Paths, symlinks, hard links and git state are read when the gate decides, and can change before the call runs.
-- **Trust you configure.** Landed-script trust trusts whoever controls a repository's remote and its local remote-tracking ref; `sanctionedRemotes` trusts every destination you list. An allow pattern in an OpenCode permission's pattern map opts the calls it matches out of the prompt.
+- **Trust you configure.** The landed provenance line the model is told rests on whoever controls a repository's remote and its local remote-tracking ref; `sanctionedRemotes` trusts every destination you list. An allow pattern in an OpenCode permission's pattern map opts the calls it matches out of the prompt.
 - **Self-protection.** The gate's own files and settings are protected only from the shapes of call it recognizes; a change made another way goes to the model like any other command.
 - **Platforms.** Symlink following is exercised by the tests on Linux only.
 

@@ -15,7 +15,7 @@ import { gitFixture } from "./helpers/git-fixture.js";
  * not fully model -- a comment, grouping, a compound command, an alias,
  * nested or cross-shell quoting, a control or lookalike character, a line too
  * long to trust -- is never allowed without the model: no fast allow, no
- * landed-script trust, no scratch-redirect exemption and no cache hit. It
+ * scratch-redirect exemption and no cache hit. It
  * goes to normal evaluation, where the deterministic denials still apply.
  *
  * Every command string in this file is data handed to the gate. None is ever run.
@@ -274,13 +274,17 @@ describe("deterministic denials still apply to a guarded line", () => {
   });
 });
 
-describe("landed-script trust never covers a guarded line", () => {
-  it("control: the narrow shape is trusted", async () => {
+describe("a landed script goes to the model with its content, guarded line or not", () => {
+  it("control: even the narrow shape is judged by the model, with content and provenance", async () => {
     const f = gitFixture();
-    const llm = new FakeLlm();
+    const llm = new FakeLlm([{ allow: true, reason: "stub allow" }]);
     const out = await build(llm).evaluate("./deploy/publish.sh --dry-run", "s", undefined, { cwd: f.work });
-    expect(out.reason).toContain("Landed script");
-    expect(llm.calls.length).toBe(0);
+    expect(llm.calls.length).toBe(1);
+    const ctx = llm.calls[0]?.fileContext as { content: string; provenance: string };
+    expect(ctx.content).toContain("echo publish");
+    expect(ctx.provenance).toContain("byte-identical");
+    // The only vouch for the run is the fake model's, never a landed skip.
+    expect(out.reason).toBe("stub allow");
   });
 
   for (const [what, c] of [

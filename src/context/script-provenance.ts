@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { analyzeCommand, SECRET_PATH, type Segment } from "../rules/command-shape.js";
 import { protectedBranchList } from "../protected-branches.js";
 import { withheldNote } from "./file-references.js";
+import { log } from "../log.js";
 
 /**
  * What can be established about a script the agent is about to run, from the
@@ -12,9 +13,9 @@ import { withheldNote } from "./file-references.js";
  *
  * `landed` is the load-bearing fact: the file's content is byte-identical to
  * the copy on the repo's remote default branch, which means it went through
- * whatever gate that branch has. A landed script needs no classifier; an
- * unlanded one gets its content shown to the model with a line saying why it
- * is unlanded (modified locally, untracked, or not in a repo at all).
+ * whatever gate that branch has. Landed is a fact for the model, no longer a
+ * skip: every recognized script run carries its content (capped, withheld
+ * where required) and this line to the classifier.
  */
 export interface ScriptProvenance {
   /** Absolute path the command resolves to. */
@@ -35,7 +36,7 @@ export interface ScriptProvenance {
   ref?: string;
   /** Path relative to the repo root, when in one. */
   repoPath?: string;
-  /** Script content, capped, when it is not landed and the file is readable. */
+  /** Script content, capped, whenever the file is readable (landed runs included). */
   content?: string;
   /** `content` is a head-slice: the file is longer than what is shown. */
   truncated?: boolean;
@@ -55,7 +56,40 @@ export interface GitRunner {
   (args: string[], cwd: string): { status: number; stdout: string };
 }
 
+/**
+ * Global git options every call carries. The repository `cwd` names may be
+ * hostile -- its `.git/config` and `.gitattributes` are attacker-written --
+ * and git runs what they name: `core.fsmonitor` executes a hook during index
+ * refreshes, `core.hooksPath` relocates hooks, and without `--no-pager` a
+ * pager (or `core.pager`'s command) can be spawned. `-c` outranks local and
+ * included config, so these overrides hold no matter what the repo sets.
+ */
+const GIT_HARDENING = ["--no-pager", "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`];
+
+/**
+ * Subcommands that run working-tree files through user-defined programs:
+ * clean/smudge/textconv filters (`status` re-hashes filtered files during
+ * stat refresh; `diff`/`grep`/`log -p` run textconv and external diffs) or
+ * hooks (`commit`, `merge`, `checkout`, ...). No `-c` override or flag
+ * disables filters globally for them -- `--no-filters` exists only on
+ * `hash-object`/`diff-files`-style plumbing -- so they fail closed here.
+ * The gate's whole git surface is read-only plumbing (`rev-parse`,
+ * `symbolic-ref`, `ls-files`, `remote`, `config --get`, `branch
+ * --show-current`, `hash-object --no-filters`), which never reaches this set;
+ * a future caller that wants a filtering command must classify, not probe.
+ */
+const GIT_FILTER_OR_HOOK_SUBCOMMANDS = new Set([
+  "add", "am", "apply", "bisect", "checkout", "cherry-pick", "clean", "commit",
+  "credential", "diff", "format-patch", "grep", "merge", "rebase", "send-email", "stash", "status",
+]);
+
 export const defaultGit: GitRunner = (args, cwd) => {
+  const sub = args[0];
+  const patchy = (sub === "log" || sub === "show") && args.some((a) => a === "-p" || a === "--patch" || a === "--textconv" || a === "--ext-diff");
+  if (GIT_FILTER_OR_HOOK_SUBCOMMANDS.has(sub) || patchy) {
+    log(`git discovery refused \`${args.join(" ")}\`: ${sub} can execute the repository's own filters or hooks; discovery is plumbing-only`);
+    return { status: 128, stdout: "" };
+  }
   // Git's own location variables override repository discovery from `cwd`. A
   // host process can carry them: OpenCode keeps a snapshot repository of its own
   // and manipulates GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY
@@ -66,7 +100,18 @@ export const defaultGit: GitRunner = (args, cwd) => {
   // rides in `args`, not the environment).
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) if (/^GIT_/i.test(key)) delete env[key];
-  const r = spawnSync("git", args, { cwd, env, encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  // Hardened environment for the same reason as GIT_HARDENING: never let
+  // anything in the environment make git prompt, page, or reach outside the
+  // named repository. Terminal prompts and askpass fail closed; system-wide
+  // config and gitattributes are outside the repository's contract and can
+  // carry hooks or filters of their own.
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_ASKPASS = "";
+  env.GIT_PAGER = "cat";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_ATTR_NOSYSTEM = "1";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  const r = spawnSync("git", [...GIT_HARDENING, ...args], { cwd, env, encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
   return { status: r.status ?? 1, stdout: (r.stdout ?? "").trim() };
 };
 
@@ -280,15 +325,19 @@ export function scriptProvenance(command: string, cwd: string, opts: ProvenanceO
   }
 
   const ref = defaultBranchRef(git, repoRoot, protectedBranchList(opts.protectedBranches));
-  const localBlob = git(["hash-object", "--", abs], repoRoot);
+  // `--no-filters`: a hostile .gitattributes plus `filter.<name>.clean` would
+  // otherwise run the repo's own program to hash the file -- arbitrary code
+  // executed by the gate's read-only probe. Hashing the raw bytes also states
+  // the truth about what will be executed.
+  const localBlob = git(["hash-object", "--no-filters", "--", abs], repoRoot);
   const remoteBlob = ref ? git(["rev-parse", "-q", "--verify", `${ref}:${repoPath}`], repoRoot) : null;
   const landed = !!(ref && localBlob.status === 0 && remoteBlob && remoteBlob.status === 0 && remoteBlob.stdout === localBlob.stdout);
 
   if (landed) {
     const summary = `script ${repoPath} is tracked and byte-identical to ${ref} (it went through that branch's own merge gate)`;
-    if (plain) return { path: abs, exists, tracked, landed, plain, ref: ref!, repoPath, summary };
-    // Landed, but run in a way its review never saw: the model judges the
-    // line, so it is shown the content too.
+    // Landed vouches for bytes, not for the run: the model judges every
+    // script, plain or not, so it is shown the content (capped, withheld
+    // where it must be) with the provenance line either way.
     const read = readCapped();
     return { path: abs, exists, tracked, landed, plain, ref: ref!, repoPath, content: read?.content, truncated: read?.truncated, originalLength: read?.originalLength, withheldBytes: read?.withheldBytes, summary };
   }

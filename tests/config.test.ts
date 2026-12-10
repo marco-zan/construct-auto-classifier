@@ -77,7 +77,7 @@ describe("loadConfig defaults", () => {
       slidingWindowMs: 300000,
       instructAgentOnDenial: true,
       headless: false,
-      trustLandedScripts: true,
+      trustLandedScripts: false,
       escalationTimeoutMinutes: 5,
       protectedBranches: ["main", "master"],
     });
@@ -102,6 +102,13 @@ describe("loadConfig defaults", () => {
     expect(c.policy.consecutiveThreshold).toBe(3);
     expect(c.llm.triageModel).toBe("openai/gpt-oss-20b");
     expect(c.llm.maxTokens).toBe(40);
+  });
+
+  it("forces trustLandedScripts false, warns on the legacy true, and honours an explicit false", () => {
+    expect(load("{}").policy.trustLandedScripts).toBe(false);
+    expect(load('{ "policy": { "trustLandedScripts": false } }').policy.trustLandedScripts).toBe(false);
+    expect(load('{ "policy": { "trustLandedScripts": true } }').policy.trustLandedScripts).toBe(false);
+    expect(fs.readFileSync(process.env.AUTO_CLASSIFIER_LOG!, "utf-8")).toContain("policy.trustLandedScripts is deprecated and ignored");
   });
 });
 

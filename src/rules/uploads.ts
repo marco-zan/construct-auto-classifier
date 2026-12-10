@@ -176,7 +176,12 @@ function describe(d: Destination | null): string {
   return d ? `${d.host}${d.path && d.path !== "/" ? d.path : ""}` : "a destination the gate cannot work out";
 }
 
-/** The value of `--flag value` / `--flag=value` / `-f value`, or undefined. */
+/**
+ * The value of `--flag value` / `--flag=value` / `-f value`. A short flag's
+ * attached form (`-XPOST`, `-Rocto/app`, `-d@x`) is read as its value too:
+ * pflag accepts it, so a rule or a check that only saw the spaced form would
+ * miss what the tool runs.
+ */
 function flagValues(args: string[], names: string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -184,13 +189,14 @@ function flagValues(args: string[], names: string[]): string[] {
     for (const n of names) {
       if (a === n && i + 1 < args.length) out.push(args[i + 1]);
       else if (n.startsWith("--") && a.startsWith(n + "=")) out.push(a.slice(n.length + 1));
+      else if (!n.startsWith("--") && a.startsWith(n) && a.length > n.length) out.push(a.slice(n.length).replace(/^=/, ""));
     }
   }
   return out;
 }
 
 function hasFlag(args: string[], names: string[]): boolean {
-  return args.some((a) => names.some((n) => a === n || (n.startsWith("--") && a.startsWith(n + "="))));
+  return args.some((a) => names.some((n) => a === n || (n.startsWith("--") && a.startsWith(n + "=")) || (!n.startsWith("--") && a.startsWith(n) && a.length > n.length)));
 }
 
 /** Positional arguments, skipping flags and the values of the flags named in `valued`. */
@@ -222,7 +228,10 @@ const CURL_VALUED = new Set([
 
 function curlFinding(seg: Segment): Finding[] {
   const a = seg.args;
-  const shortCluster = a.some((w) => /^-[a-zA-Z]+$/.test(w) && /[TFd]/.test(w));
+  // A short cluster carrying T, F or d uploads, with the value attached or
+  // spaced: `-sd @x`, `-d@x` and `-Tbackup.tar.gz` all send; only the letters
+  // before the first non-letter count, and `--data…` is matched by name below.
+  const shortCluster = a.some((w) => /^-[a-zA-Z]*[TFd]/.test(w));
   if (!shortCluster && !hasFlag(a, CURL_UPLOAD_LONG)) return [];
   const urls = [...flagValues(a, ["--url"]), ...positionals(a, CURL_VALUED)];
   const dests = urls.map(parseLooseUrl).filter((d): d is Destination => d !== null);
@@ -332,12 +341,18 @@ function gitFinding(seg: Segment, ctx: UploadContext, cwd: string | undefined, v
   const a = seg.args;
   let i = 0;
   let dir = cwd;
-  while (i < a.length && a[i].startsWith("-")) {
-    if (a[i] === "-C" && i + 1 < a.length) {
-      const target = expandVars(a[i + 1], vars);
+  while (i < a.length && a[i]!.startsWith("-")) {
+    const w = a[i]!;
+    // -C accepts its directory spaced, attached (`-C/work/b`) or with `=`.
+    let attached: string | undefined;
+    if (w === "-C") attached = i + 1 < a.length ? a[i + 1] : undefined;
+    else if (/^-C=/.test(w)) attached = w.slice(3);
+    else if (/^-C[^=]/.test(w)) attached = w.slice(2);
+    if (attached !== undefined) {
+      const target = expandVars(attached, vars);
       dir = target === undefined ? undefined : resolveDir(dir, target);
     }
-    if (GIT_GLOBAL_VALUED.has(a[i])) i++;
+    if (GIT_GLOBAL_VALUED.has(w)) i++;
     i++;
   }
   const sub = a[i];

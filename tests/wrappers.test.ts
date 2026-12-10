@@ -169,7 +169,9 @@ describe("fast-allow never becomes looser through a wrapper", () => {
   // Wrappers the parser already strips before a rule is matched: a fast rule
   // vouches for `sudo git status` exactly as it did before.
   const STRIPPED_BEFORE = new Set(["nohup", "command", "nice -n 5", "nice -10"]);
-  const ALLOWED = ["git status", "ls -la", "rg foo", "journalctl -u nginx", "git push origin feature", "pwd"];
+  // No test-runner or `rg` entry: the shipped defaults no longer fast-allow
+  // them (they execute or read whatever the repository names).
+  const ALLOWED = ["git status", "ls -la", "journalctl -u nginx", "git push origin feature", "pwd"];
 
   test("the plain forms are fast-allowed", () => {
     for (const c of ALLOWED) expect({ c, r: evaluateFastRules(c, rules, "/repo")?.matched }).toEqual({ c, r: "allow" });

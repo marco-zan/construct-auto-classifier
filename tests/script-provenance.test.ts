@@ -36,15 +36,16 @@ describe("findScriptInvocation", () => {
 });
 
 describe("scriptProvenance", () => {
-  it("a committed, pushed, unmodified script is landed", () => {
+  it("a committed, pushed, unmodified script is landed, and its content is still shown", () => {
     const f = gitFixture();
     const p = scriptProvenance("./deploy/publish.sh", f.work)!;
     expect(p.exists).toBe(true);
     expect(p.tracked).toBe(true);
     expect(p.landed).toBe(true);
+    expect(p.plain).toBe(true);
     expect(p.ref).toBe("origin/main");
     expect(p.repoPath).toBe("deploy/publish.sh");
-    expect(p.content).toBeUndefined();
+    expect(p.content).toContain("echo publish");
     expect(p.summary).toContain("byte-identical to origin/main");
   });
 

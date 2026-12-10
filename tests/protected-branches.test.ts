@@ -10,6 +10,7 @@ import { scriptProvenance, type GitRunner } from "../src/context/script-provenan
 import { AutoClassifier } from "../src/index.js";
 import { StateManager } from "../src/state/state-manager.js";
 import { testConfig } from "./helpers/config.js";
+import { FakeLlm } from "./helpers/fake-llm.js";
 
 // policy.protectedBranches: the branches a force-push or delete on a remote
 // counts as data destruction, and a plain push is never fast-allowed to.
@@ -80,6 +81,26 @@ describe("policy.protectedBranches: the default push fast-allow", () => {
     expect(push(c, "git push origin release/1.x")).toBeNull();
     expect(push(c, "git push origin release/1ax")).toBe("allow");
   });
+
+  it("a protected branch is protected however the ref is spelled", () => {
+    const c = load("{}");
+    // `refs/heads/main` is a push to main by its long name: the old rule
+    // guarded only the ref's start and fast-allowed it.
+    expect(push(c, "git push origin refs/heads/main")).toBeNull();
+    expect(push(c, "git push origin refs/heads/master")).toBeNull();
+    expect(push(c, "git push -u origin refs/heads/main")).toBeNull();
+    expect(push(c, "git push --set-upstream origin refs/heads/main")).toBeNull();
+    // A component merely starting with a protected name stays allowed.
+    expect(push(c, "git push origin refs/heads/feature")).toBe("allow");
+    expect(push(c, "git push origin refs/heads/mainfix")).toBe("allow");
+  });
+
+  it("a multi-component protected name protects its refs/ spelling too", () => {
+    process.env.AUTO_CLASSIFIER_PROTECTED_BRANCHES = "release/1.x";
+    const c = load("{}");
+    expect(push(c, "git push origin refs/heads/release/1.x")).toBeNull();
+    expect(push(c, "git push origin release/1.x")).toBeNull();
+  });
 });
 
 describe("policy.protectedBranches: the model-facing text", () => {
@@ -135,15 +156,20 @@ describe("policy.protectedBranches: script provenance's default-branch fallback"
     expect(p.ref).toBe("origin/development");
   });
 
-  it("the gate passes policy.protectedBranches through", async () => {
+  it("the gate passes policy.protectedBranches through to the model's provenance line", async () => {
     const stateDir = fs.mkdtempSync(path.join(dir, "state-"));
+    // Landed scripts reach the model with their provenance (the landed-trust
+    // removal); the configured list is what names `origin/development` in
+    // that provenance line.
+    const llm = new FakeLlm([{ allow: true }]);
     const gate = new AutoClassifier(testConfig({ protectedBranches: ["main", "master", "development"] }), {
       git,
       stateManager: new StateManager(300000, 3, stateDir),
-      classifier: { classify: async () => ({ allow: false, reason: "model", source: "llm" }) },
+      classifier: llm,
     });
-    const out = await gate.evaluate("./run.sh", "s1", undefined, { cwd: dir });
-    expect(out.decision).toBe("allow");
-    expect(out.reason).toContain("origin/development");
+    await gate.evaluate("./run.sh", "s1", undefined, { cwd: dir });
+    expect(llm.calls.length).toBe(1);
+    const ctx = llm.calls[0]?.fileContext as { provenance: string };
+    expect(ctx.provenance).toContain("origin/development");
   });
 });

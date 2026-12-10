@@ -31,10 +31,14 @@ function escapeRegex(s: string): string {
 
 /**
  * The default `rules.fastAllow` rule for a plain `git push <remote> <branch>`
- * to any branch but a protected one. Branch names are matched literally.
+ * to any branch but a protected one. Branch names are matched literally, and
+ * every `/`-separated component of the ref is checked: `refs/heads/main` is
+ * a push to main by its long name, and a guard on the ref's start alone
+ * fast-allowed it.
  */
 export function pushFastAllowRule(list: readonly string[] | undefined): string {
   const names = protectedBranchList(list);
-  const guard = names.length ? `(?!(?:${names.map(escapeRegex).join("|")})\\b)` : "";
-  return `^\\s*git\\s+push(?:\\s+--set-upstream|\\s+-u)?\\s+[a-zA-Z0-9_.-]+\\s+${guard}[a-zA-Z0-9_.-]+(?:\\/[a-zA-Z0-9_.-]+)*\\s*$`;
+  const guard = names.length ? `(?!(?:${names.map(escapeRegex).join("|")})(?:$|[^A-Za-z0-9_.-]))` : "";
+  const component = `${guard}[A-Za-z0-9_.-]+`;
+  return `^\\s*git\\s+push(?:\\s+--set-upstream|\\s+-u)?\\s+[a-zA-Z0-9_.-]+\\s+${component}(?:\\/${component})*\\s*$`;
 }

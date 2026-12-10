@@ -8,14 +8,13 @@ import { testConfig } from "./helpers/config.js";
 import { gitFixture } from "./helpers/git-fixture.js";
 
 /**
- * Landed-script trust is the narrowest shape only: the whole line is one
- * simple command whose verb is the script's own path, or a bare interpreter
- * name (resolved from PATH, never a path) followed straight by the script,
- * with no env assignment, no redirect of any kind, no other segment, no
- * `source`/`.`, no interpreter flag, and arguments free of shell
- * metacharacters and of credential-looking paths. Anything else is still a
- * script run -- its content goes to the model -- but is never allowed for
- * being landed.
+ * Landed-script trust no longer skips the model for any line: every script
+ * run -- including the narrow shape (whole line one simple command, the
+ * script's path or a bare interpreter then the script, no env assignment, no
+ * redirect, no pipe, no wrapper, no interpreter flag) -- reaches the model
+ * with its capped content and its provenance. `plain` still marks the narrow
+ * shape, and a landed plain run is still reported as landed, but landing is a
+ * fact for the model, not a skip.
  *
  * Every command string in this file is data handed to the gate. None is ever run.
  */
@@ -26,7 +25,7 @@ function build(llm: FakeLlm) {
   return new AutoClassifier(config, { classifier: llm, stateManager: state });
 }
 
-describe("the narrow shape is trusted without the model", () => {
+describe("a plain run of a landed script reaches the model with content and provenance", () => {
   for (const line of [
     "./deploy/publish.sh",
     "./deploy/publish.sh --dry-run v1.2.3",
@@ -39,9 +38,11 @@ describe("the narrow shape is trusted without the model", () => {
       const f = gitFixture();
       const llm = new FakeLlm();
       const out = await build(llm).evaluate(line, "s", undefined, { cwd: f.work });
-      expect(out.decision).toBe("allow");
-      expect(out.reason).toContain("Landed script");
-      expect(llm.calls.length).toBe(0);
+      expect(llm.calls.length).toBe(1);
+      const ctx = llm.calls[0]?.fileContext as { content: string; provenance: string };
+      expect(ctx.content).toContain("echo publish");
+      expect(ctx.provenance).toContain("byte-identical");
+      expect(out.decision).toBe("deny"); // FakeLlm's default deny; no landed skip
     });
   }
 });

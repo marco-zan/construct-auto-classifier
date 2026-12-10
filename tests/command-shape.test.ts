@@ -52,7 +52,8 @@ describe("analyzeCommand tells", () => {
       "git status",
       "git -c user.name='foo' -c user.email='bar' commit -m 'hello'",
       "ls -la /etc",
-      "sudo -u root cat /etc/os-release",
+      "sudo cat /etc/os-release",
+      "sudo -n journalctl -u nginx",
       "grep -rn foo src/ | head",
       "pytest tests/ 2>&1",
       "cmd >/dev/null 2>&1",
@@ -148,6 +149,91 @@ describe("analyzeCommand tells", () => {
     expect(tells("GIT_PAGER='rm -rf /' git log")).toContain("GIT_PAGER= prefix");
     expect(tells("RUST_LOG=debug cargo check")).toEqual([]);
   });
+
+  it("reports any env prefix outside the safe list, and the duplicate-verb sudo trick", () => {
+    // A prefix name's position never hides it: `sudo -p ls` makes the first
+    // `ls` a flag value, so position-based scanning must still see the
+    // LD_PRELOAD behind it -- the bug where indexOf(verb) pointed at that
+    // first `ls` and made the assignment look post-verb.
+    expect(tells("sudo -p ls LD_PRELOAD=/tmp/evil.so ls")).toContain("LD_PRELOAD= prefix");
+    for (const c of ["FOO=1 git status", "AWS_PROFILE=victim ls", "RUSTC_WRAPPER=/tmp/evil cargo check", "env -i TOKEN=x ls"]) {
+      expect(tells(c).some((t) => t.startsWith("env assignment before the command"))).toBe(true);
+    }
+    for (const c of ["NO_COLOR=1 ls -la", "LC_ALL=C sort f", "TZ=UTC date", "RUST_BACKTRACE=1 cargo check"]) {
+      expect(tells(c)).toEqual([]);
+    }
+  });
+
+  it("reports sudo/doas flags that are not inert", () => {
+    expect(tells("sudo -E journalctl -u nginx")).toContain("sudo with -E (privilege wrapper flag)");
+    expect(tells("sudo --preserve-env=PATH ls")).toContain("sudo with --preserve-env=PATH (privilege wrapper flag)");
+    expect(tells("sudo -s")).toContain("sudo with -s (privilege wrapper flag)");
+    expect(tells("sudo -p ls LD_PRELOAD=/tmp/evil.so ls")).toContain("sudo with -p (privilege wrapper flag)");
+    expect(tells("doas -u root ls")).toContain("doas with -u (privilege wrapper flag)");
+    expect(tells("sudo -n ls")).toEqual([]);
+    expect(tells("doas -n ls")).toEqual([]);
+  });
+
+  it("reports git hook- and signature-skipping flags", () => {
+    expect(tells("git commit --no-verify -m msg")).toContain("git commit skips hooks or signing (--no-verify)");
+    expect(tells("git commit -n -m msg")).toContain("git commit skips hooks or signing (--no-verify)");
+    expect(tells("git commit -an -m msg")).toContain("git commit skips hooks or signing (--no-verify)");
+    expect(tells("git commit --no-gpg-sign -m msg")).toContain("git commit skips hooks or signing (--no-verify)");
+    // A cluster with the message attached still starts with its flags.
+    for (const c of ['git commit -nm"fix 1"', 'git commit -anm"feat: 2"', "git commit -nm1", 'git commit -nqm"msg"']) {
+      expect(tells(c)).toContain("git commit skips hooks or signing (--no-verify)");
+    }
+    expect(tells("git push --no-verify origin feature")).toContain("git push skips hooks (--no-verify)");
+    // commit.gpgsign=false switches signing off: a guard bypass, not identity.
+    expect(tells("git -c commit.gpgsign=false commit -m msg")).toContain("git with -c/--output/--exec-path/--git-dir");
+    // Message text after a value-taking flag is a message, not flags.
+    for (const c of ['git commit -m"no change"', 'git commit -am"feat: notes"', 'git commit -m "rename network feature"', "git commit -m ok --author 'nobody <n@x>'"]) {
+      expect(tells(c)).toEqual([]);
+    }
+  });
+
+  it("never lets a privilege wrapper buy git's write verbs a fast rule", () => {
+    for (const c of [
+      "sudo git commit -m msg",
+      "sudo git add src/",
+      "sudo git push origin feature",
+      "doas git commit -m msg",
+      "sudo -n git commit -m msg",
+      "sudo git am patch.mbx",
+      "sudo git apply x.diff",
+    ]) {
+      expect(tells(c).some((t) => t.includes("privilege wrapper"))).toBe(true);
+    }
+    // Reads through sudo keep their (read-only) verdict.
+    for (const c of ["sudo git status", "sudo git log --oneline", "sudo git diff", "doas git show HEAD"]) {
+      expect(tells(c)).toEqual([]);
+    }
+  });
+
+  it("reports rg reaching hidden, ignored, followed or out-of-tree paths", () => {
+    expect(tells("rg --hidden token")).toContain("rg reads hidden, ignored or symlinked files");
+    expect(tells("rg --no-ignore token src")).toContain("rg reads hidden, ignored or symlinked files");
+    expect(tells("rg --follow foo .")).toContain("rg reads hidden, ignored or symlinked files");
+    expect(tells("rg -L foo .")).toContain("rg reads hidden, ignored or symlinked files");
+    expect(tells("rg -uu token")).toContain("rg reads hidden, ignored or symlinked files");
+    expect(tells("rg -Lf pats .")).toContain("rg reads hidden, ignored or symlinked files");
+    // Pattern files, globs and transparent decompression widen what is read.
+    for (const c of ["rg -f pats.txt foo", "rg --file pats.txt foo", "rg --files-from list.txt", "rg -z foo", "rg --search-zip foo", "rg -g '*.env' token", "rg --glob '**/.git/config' token", "rg --iglob '.*' token"]) {
+      expect(tells(c)).toContain("rg reads file lists, globs or compressed input");
+    }
+    expect(tells("rg foo ~")).toContain("rg searches a path outside the workspace");
+    expect(tells("rg foo /home")).toContain("rg searches a path outside the workspace");
+    expect(tells("rg foo ../other")).toContain("rg searches a path outside the workspace");
+    // Traversal by component, not only as a prefix.
+    expect(tells("rg foo ./..")).toContain("rg searches a path outside the workspace");
+    expect(tells("rg foo src/../.git")).toContain("rg searches a path outside the workspace");
+    expect(tells("rg foo $WORKSPACE")).toContain("rg searches a path outside the workspace");
+    expect(tells("rg -l foo src/")).toEqual([]);
+    expect(tells("rg TODO .")).toEqual([]);
+    expect(tells("rg -i -C3 TODO src/")).toEqual([]);
+    expect(tells("rg -F 'x.y' src")).toEqual([]);
+    expect(tells("rg --type ts TODO .")).toEqual([]);
+  });
 });
 
 describe("envAssignments and redirectTargets (exported for self-protection.ts)", () => {
@@ -155,6 +241,9 @@ describe("envAssignments and redirectTargets (exported for self-protection.ts)",
     const seg = analyzeCommand("FOO=1 BAR=2 sudo git status").segments[0];
     expect(envAssignments(seg)).toEqual(["FOO=1", "BAR=2"]);
     expect(envAssignments(analyzeCommand("git status").segments[0])).toEqual([]);
+    // The flag value repeats the verb: the assignment must still be found by
+    // position, not by the verb word's first occurrence.
+    expect(envAssignments(analyzeCommand("sudo -p ls LD_PRELOAD=/tmp/evil.so ls").segments[0])).toEqual(["LD_PRELOAD=/tmp/evil.so"]);
   });
 
   it("returns raw redirect targets, excluding fd dups and /dev/null", () => {

@@ -35,10 +35,18 @@
     "./opencode-plugin": {
       "types": "./dist/adapters/opencode.d.ts",
       "default": "./dist/opencode-plugin.js"
+    },
+    "./opencode-v2": {
+      "types": "./dist/adapters/opencode-v2.d.ts",
+      "default": "./dist/opencode-v2-plugin.js"
+    },
+    "./server": {
+      "types": "./dist/adapters/opencode-v2.d.ts",
+      "default": "./dist/opencode-v2-plugin.js"
     }
   },
   "scripts": {
-    "build": "bun build ./src/cli.ts --outfile ./dist/cli.js --target node && bun build ./src/adapters/opencode.ts --outfile ./dist/opencode-plugin.js --target node && bun build ./src/index.ts --outfile ./dist/index.js --target node && tsc --emitDeclarationOnly -p .",
+    "build": "bun build ./src/cli.ts --outfile ./dist/cli.js --target node && bun build ./src/adapters/opencode.ts --outfile ./dist/opencode-plugin.js --target node && bun build ./src/adapters/opencode-v2.ts --outfile ./dist/opencode-v2-plugin.js --target node --external @opencode/plugin --external @opencode/client --external @opencode/schema --external effect && bun build ./src/index.ts --outfile ./dist/index.js --target node && tsc --emitDeclarationOnly -p .",
     "build:binary": "bun build --compile --minify ./src/cli.ts --outfile ./dist/auto-classifier",
     "test": "bun test",
     "typecheck": "tsc --noEmit -p ."
@@ -61,6 +69,7 @@
     "typesafe"
   ],
   "devDependencies": {
+    "@opencode/plugin": "2.2.6",
     "@types/node": "^22.0.0",
     "typescript": "^5.4.0"
   }

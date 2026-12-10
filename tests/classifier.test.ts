@@ -156,19 +156,21 @@ describe("AutoClassifier.evaluate end to end", () => {
 });
 
 describe("AutoClassifier: scripts are judged on provenance", () => {
-  it("a landed script is allowed without the model", async () => {
+  it("a landed plain run reaches the model with its content and provenance", async () => {
     const f = gitFixture();
     const llm = new FakeLlm();
     const out = await build(llm).evaluate("./deploy/publish.sh", "s", undefined, { cwd: f.work });
-    expect(out.decision).toBe("allow");
-    expect(out.reason).toContain("Landed script");
-    expect(llm.calls.length).toBe(0);
+    expect(llm.calls.length).toBe(1);
+    expect(out.decision).toBe("deny");
+    const ctx = llm.calls[0]?.fileContext as { content: string; provenance: string };
+    expect(ctx.content).toContain("echo publish");
+    expect(ctx.provenance).toContain("byte-identical");
   });
 
-  // A landed script vouches for its own bytes run plainly. An env prefix
-  // (LD_PRELOAD, BASH_ENV), an output redirect or a trailing tee changes what
-  // the run does, and the review of the script's bytes never saw it. The full
-  // narrow-shape matrix is in landed-script-trust.test.ts.
+  // Landed trust is disabled: an env prefix (LD_PRELOAD, BASH_ENV), an output
+  // redirect or a trailing tee change what the run does, and even the plain
+  // run of the reviewed bytes no longer skips review. The full narrow-shape
+  // matrix is in landed-script-trust.test.ts.
   for (const line of [
     "LD_PRELOAD=/tmp/x.so ./deploy/publish.sh",
     "BASH_ENV=/tmp/x ./deploy/publish.sh",
@@ -201,12 +203,16 @@ describe("AutoClassifier: scripts are judged on provenance", () => {
     expect(ctx.provenance).toContain("MODIFIED locally");
   });
 
-  it("trustLandedScripts=false still sends a landed script to the model, with its provenance", async () => {
-    const f = gitFixture();
-    const llm = new FakeLlm([{ allow: true, reason: "fine" }]);
-    await build(llm, { trustLandedScripts: false }).evaluate("./deploy/publish.sh", "s", undefined, { cwd: f.work });
-    expect(llm.calls.length).toBe(1);
-    expect((llm.calls[0]?.fileContext as { provenance: string }).provenance).toContain("byte-identical");
+  it("no trustLandedScripts value, true or false, skips the model for a landed script", async () => {
+    for (const trust of [true, false]) {
+      const f = gitFixture();
+      const llm = new FakeLlm([{ allow: true, reason: "fine" }]);
+      await build(llm, { trustLandedScripts: trust }).evaluate("./deploy/publish.sh", "s", undefined, { cwd: f.work });
+      expect(llm.calls.length).toBe(1);
+      const ctx = llm.calls[0]?.fileContext as { content: string; provenance: string };
+      expect(ctx.provenance).toContain("byte-identical");
+      expect(ctx.content).toContain("echo publish");
+    }
   });
 
   it("a caller-supplied fileContext is used as given", async () => {

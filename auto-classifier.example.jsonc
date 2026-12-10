@@ -96,11 +96,11 @@
     // is told you were unavailable (OpenCode, and agy inside tmux)
     "escalationTimeoutMinutes": 5,
 
-    // A script tracked in git and byte-identical to its repo's remote default branch went through
-    // that branch's merge gate: allow it without the model when the line runs only it (`./x.sh args`
-    // or `bash x.sh args`: no redirect, pipe, env prefix, wrapper, interpreter flag or second
-    // command). Set false to classify every script.
-    "trustLandedScripts": true,
+    // Deprecated and ignored. A script byte-identical to its repo's remote default branch is still
+    // reported as landed, but landed no longer skips the model: every script run goes to the model
+    // with its capped content and that provenance line. Setting this to true logs a warning and
+    // changes nothing; the value in force is always false.
+    "trustLandedScripts": false,
 
     // Branches whose force-push or deletion on a remote is a harm, and that a plain `git push`
     // is never fast-allowed to (a push there goes to the model). Also the branches tried, in

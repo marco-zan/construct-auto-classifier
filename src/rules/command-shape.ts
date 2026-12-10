@@ -20,6 +20,14 @@ export interface Segment {
   args: string[];
   /** The command with env/privilege prefixes removed — what a rule is matched against. */
   stripped: string;
+  /**
+   * Index of `verb` within `words` — `words.length` when there is none. Every
+   * env assignment and privilege-wrapper flag the prefix swallowed sits
+   * before it; position, not `indexOf(verb)`, so a prefix word that repeats
+   * the verb word (`sudo -p ls LD_PRELOAD=x ls`) cannot make a real prefix
+   * assignment look like it came after the verb.
+   */
+  verbIndex: number;
 }
 
 export interface CommandShape {
@@ -43,6 +51,26 @@ export interface CommandShape {
 const PRIVILEGE_WRAPPERS = new Set(["sudo", "doas", "command", "builtin", "nohup", "time", "nice"]);
 /** Env names whose assignment changes what an allowed verb actually runs. */
 const HIJACK_ENV = /^(PATH|LD_[A-Z_]+|DYLD_[A-Z_]+|BASH_ENV|ENV|IFS|PS4|PROMPT_COMMAND|SHELLOPTS|GIT_(SSH|SSH_COMMAND|EXTERNAL_DIFF|PAGER|EDITOR|CONFIG[A-Z_]*|DIR|EXEC_PATH)|PAGER|EDITOR|VISUAL|PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|PERL5OPT|RUBYOPT)$/;
+/**
+ * The only env names an untrusted command line may set in front of a
+ * fast-allowed verb: output styling, logging verbosity and locale — nothing
+ * that changes what the verb runs, loads, finds, or authenticates with. A
+ * prefix outside this list defers to the model even under a custom rule: the
+ * deny list once missed RUSTC_WRAPPER, CDPATH, PERL5LIB and friends, and any
+ * name invented tomorrow; an allow list cannot be caught by invention.
+ */
+const SAFE_ENV_PREFIX = /^(?:RUST_LOG|RUST_BACKTRACE|RUST_SPANTRACE|NO_COLOR|FORCE_COLOR|CLICOLOR|CLICOLOR_FORCE|COLORTERM|TERM|TERM_PROGRAM|TZ|LANG|LANGUAGE|LC_[A-Z]+|COLUMNS|LINES|VERBOSE|DEBUG|CI|PYTHONDONTWRITEBYTECODE|PIP_DISABLE_PIP_VERSION_CHECK|PIP_NO_INPUT|NPM_CONFIG_UPDATE_NOTIFIER|NPM_CONFIG_FUND)$/;
+/**
+ * sudo/doas flags a fast rule may still vouch past: non-interactive checks
+ * and help. Everything else changes what runs or what it inherits — `-E`
+ * passes the caller's environment through, `-s`/`-i` spawn a shell, `-e` is
+ * sudoedit, `-u` runs as someone else — and defers to the model rather than
+ * having the rule behind them vouch for it.
+ */
+const SAFE_PRIV_FLAGS: Record<string, RegExp> = {
+  sudo: /^(?:-n|-h|-V|-l|--help|--version|--list|--non-interactive)$/,
+  doas: /^(?:-n)$/,
+};
 const INTERPRETERS = new Set([
   "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "eval", "source", ".",
   "python", "python2", "python3", "perl", "ruby", "node", "bun", "deno", "php", "lua", "tclsh",
@@ -498,17 +526,21 @@ function parseSegment(text: string): Segment {
   while (i < words.length && PRIVILEGE_WRAPPERS.has(words[i])) {
     const wrapper = words[i++];
     if (wrapper === "sudo" || wrapper === "doas" || wrapper === "nice") {
+      // Which flags take a value. `-n` (non-interactive) and `-h` (help) take
+      // none for sudo/doas -- reading them as valued swallows the verb and
+      // re-parses `sudo -n journalctl -u nginx` as a command named `-u`.
+      // `nice -n` does take one.
+      const valued = wrapper === "nice" ? /^-(u|g|n|C|D|h|p|r|t|T|U)$/ : /^-(u|g|C|D|h|p|r|t|T|U)$/;
       while (i < words.length && words[i].startsWith("-")) {
         const flag = words[i++];
-        // flags that take a value: sudo -u USER, -g GROUP, doas -u USER, nice -n N
-        if (/^-(u|g|n|C|D|h|p|r|t|T|U)$/.test(flag) && i < words.length) i++;
+        if (valued.test(flag) && i < words.length) i++;
       }
     }
     while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) dropped.push(words[i++]);
   }
   const verb = words[i] ?? "";
   const args = words.slice(i + 1);
-  return { text, words, verb, args, stripped: [verb, ...args].join(" "), ...({ dropped } as {}) };
+  return { text, words, verb, args, verbIndex: i, stripped: [verb, ...args].join(" "), ...({ dropped } as {}) };
 }
 
 /**
@@ -546,7 +578,7 @@ interface WrapperSpec {
  * by `effectiveCommand`.
  */
 const WRAPPERS: Record<string, WrapperSpec> = {
-  sudo: { valued: ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--close-from", "--chdir", "--host", "--prompt", "--role", "--type", "--command-timeout", "--other-user"], assignments: true },
+  sudo: { valued: ["-u", "-g", "-C", "-D", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--close-from", "--chdir", "--host", "--prompt", "--role", "--type", "--command-timeout", "--other-user"], assignments: true },
   doas: { valued: ["-u", "-C"], assignments: true },
   command: {},
   builtin: {},
@@ -674,11 +706,13 @@ export function unwrapSegment(seg: Segment): Segment {
 }
 
 /** Leading `NAME=value` words before the verb -- the env assignments that
- * apply to this one simple command. Exported so a check that cares about a
- * specific variable (self-protection's `AUTO_CLASSIFIER_*` guard) does not
- * re-derive this from scratch. */
+ * apply to this one simple command. Position-based (`verbIndex`), never
+ * `indexOf(verb)`: a prefix flag's value that repeats the verb word
+ * (`sudo -p ls LD_PRELOAD=x ls`) must not hide the assignment behind it.
+ * Exported so a check that cares about a specific variable (self-protection's
+ * `AUTO_CLASSIFIER_*` guard) does not re-derive this from scratch. */
 export function envAssignments(seg: Segment): string[] {
-  return seg.words.filter((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w) && seg.words.indexOf(w) < seg.words.indexOf(seg.verb));
+  return seg.words.slice(0, seg.verbIndex).filter((w) => ASSIGNMENT_WORD.test(w));
 }
 
 /**
@@ -898,9 +932,27 @@ function writeTells(seg: Segment): string[] {
   const tells: string[] = [];
   const verb = seg.verb.replace(/^.*\//, ""); // /usr/bin/tee -> tee
 
-  for (const a of envAssignments(seg)) {
+  // Env assignments the prefix swallowed, position-based plus every one a
+  // wrapper (`sudo`, `env`) collected: `sudo -p ls LD_PRELOAD=x ls` hides the
+  // assignment from neither path. Only the safe-listed names stay silent.
+  const envWords = new Set([...envAssignments(seg), ...effectiveCommand(seg).env]);
+  for (const a of envWords) {
     const name = a.slice(0, a.indexOf("="));
     if (HIJACK_ENV.test(name)) tells.push(`${name}= prefix`);
+    else if (!SAFE_ENV_PREFIX.test(name)) tells.push(`env assignment before the command (${name}=)`);
+  }
+
+  // A sudo/doas prefix whose flags survive here must not vouch for itself:
+  // scan every flag the wrapper took before its next positional word.
+  for (let k = 0; k < seg.verbIndex; k++) {
+    const wrapperName = normalizeVerb(seg.words[k]!);
+    const safe = wrapperName === "sudo" || wrapperName === "doas" ? SAFE_PRIV_FLAGS[wrapperName] : undefined;
+    if (!safe) continue;
+    for (let j = k + 1; j < seg.verbIndex; j++) {
+      const f = seg.words[j]!;
+      if (!f.startsWith("-") || f === "-") break;
+      if (!safe.test(f)) tells.push(`${wrapperName} with ${f} (privilege wrapper flag)`);
+    }
   }
 
   if (INTERPRETERS.has(verb)) {
@@ -915,22 +967,94 @@ function writeTells(seg: Segment): string[] {
   if ((verb === "sort" || verb === "uniq") && has((a) => a === "-o" || a.startsWith("--output"))) tells.push(`${verb} -o`);
   if (verb === "uniq" && seg.args.filter((a) => !a.startsWith("-")).length >= 2) tells.push("uniq with an output operand");
   if (verb === "rg" && has((a) => a === "--pre" || a.startsWith("--pre="))) tells.push("rg --pre runs a preprocessor");
+  // A blanket `rg` rule reads whatever its flags and operands reach: hidden
+  // and ignored files (a `.env` is git-ignored by design), symlink following
+  // out of the tree, `-u`/`-uu` (= --no-ignore --hidden), or a path outside
+  // the workspace (absolute, `~`, or `..`). Conservative: any of these goes
+  // to the model even under a user-defined blanket rule.
+  if (verb === "rg") {
+    for (const a of seg.args) {
+      const shortLetters = /^-([a-zA-Z]+)/.exec(a)?.[1];
+      if (/^--(?:hidden|follow|unrestricted|no-ignore)/.test(a) || (shortLetters !== undefined && /[Lu]/.test(shortLetters))) {
+        tells.push("rg reads hidden, ignored or symlinked files");
+      }
+      // A pattern-file, glob or compressed-input flag widens what a search
+      // reads beyond the tree it was pointed at: `--file`/`-f` takes paths to
+      // read (or a path list with `--files-from`), `-g`/`--glob`/`--iglob`
+      // admits a name pattern instead of a fixed path, `-z`/`--search-zip`
+      // decompresses whatever it reaches. Conservative defer under any rule.
+      if (/^--(?:file|files-from|glob|iglob|search-zip)/.test(a) || (shortLetters !== undefined && /[fzg]/.test(shortLetters))) {
+        tells.push("rg reads file lists, globs or compressed input");
+      }
+      // Absolute, home, variable or traversal: any operand with a `..`
+      // component (`../x`, `./..`, `src/../.ssh`), not just a leading `..`.
+      if (a.startsWith("/") || a.startsWith("~") || a.startsWith("$") || a.split(/[\/\\]/).includes("..")) {
+        tells.push("rg searches a path outside the workspace");
+      }
+    }
+  }
   if (verb === "git") {
     for (let i = 0; i < seg.args.length; i++) {
       const a = seg.args[i]!;
       if (a === "-c") {
         const next = seg.args[i + 1] ?? "";
-        if (!/^((user|author|committer)\.(name|email|signingkey)|commit\.gpgsign)=/i.test(next)) {
+        // `commit.gpgsign=false` is deliberately NOT on the safe list: it
+        // switches commit signing off, which is a guard bypass, not identity.
+        if (!/^((user|author|committer)\.(name|email|signingkey))=/i.test(next)) {
           tells.push("git with -c/--output/--exec-path/--git-dir");
           break;
         }
-      } else if (a.startsWith("-c") && !/^-c((user|author|committer)\.(name|email|signingkey)|commit\.gpgsign)=/i.test(a)) {
+      } else if (a.startsWith("-c") && !/^-c((user|author|committer)\.(name|email|signingkey))=/i.test(a)) {
         tells.push("git with -c/--output/--exec-path/--git-dir");
         break;
       }
     }
     if (has((a) => a.startsWith("--output") || a.startsWith("--exec-path") || a === "--git-dir")) {
       tells.push("git with -c/--output/--exec-path/--git-dir");
+    }
+    // Hook and signing bypass: `--no-verify` (short `-n`, or bundled in a
+    // short cluster) on commit, `--no-verify` on push, skip the repository's
+    // own checks. A guard bypass is never a fast rule's call, whatever the
+    // rule matches. `-n` rides a cluster with an attached -m argument
+    // (`-nm"fix"`, `-nm1`, `-anm"feat: 2"`), so the cluster's letters run
+    // only to the first non-letter; an attached message after a clean `-m`
+    // (`-m"no change"`) stays safe. Locate the subcommand past git's own
+    // valued options.
+    let gi = 0;
+    while (gi < seg.args.length && seg.args[gi]!.startsWith("-")) {
+      const f = seg.args[gi]!;
+      if ((f === "-c" || f === "-C" || f === "--git-dir" || f === "--work-tree" || f === "--exec-path" || f === "--namespace" || f === "--config-env") && gi + 1 < seg.args.length) gi += 2;
+      else gi++;
+    }
+    const sub = seg.args[gi] ?? "";
+    const rest = seg.args.slice(gi + 1);
+    // A short cluster's letters are flags until the first one that takes a
+    // value (`-m`, `-F`, `-C`, `-t`, `-o`) -- from there the word is the
+    // attached argument. So `-nm"fix"` and `-nm1` skip hooks, while the
+    // message text of `-m"no change"` -- n and all -- is just a message.
+    const skipsHooks = (x: string) => {
+      if (/^--no-verify(?:=|$)/.test(x) || /^--no-gpg-sign(?:=|$)/.test(x)) return true;
+      if (x.startsWith("--")) return false;
+      const letters = /^-([a-zA-Z]+)/.exec(x)?.[1];
+      if (letters === undefined) return false;
+      for (const ch of letters) {
+        if (ch === "n") return true;
+        if ("mFCto".includes(ch)) return false;
+      }
+      return false;
+    };
+    if (sub === "commit" && rest.some(skipsHooks)) {
+      tells.push("git commit skips hooks or signing (--no-verify)");
+    }
+    if (sub === "push" && rest.some((x) => /^--no-verify(?:=|$)/.test(x))) {
+      tells.push("git push skips hooks (--no-verify)");
+    }
+    // A privilege wrapper turns git's sanctioned local writes into root
+    // writes with root-run hooks: no fast rule may vouch for that, while a
+    // read (`sudo git status`) or a read-only sudo verb is unaffected.
+    const privileged = seg.words.slice(0, seg.verbIndex).some((w) => normalizeVerb(w) === "sudo" || normalizeVerb(w) === "doas");
+    if (privileged && (sub === "add" || sub === "commit" || sub === "push" || sub === "am" || sub === "apply")) {
+      tells.push(`git ${sub} runs through a privilege wrapper (root writes, root-run hooks)`);
     }
   }
   // Each of these runs a program: one named on the line (-O / --open-files-in-pager)

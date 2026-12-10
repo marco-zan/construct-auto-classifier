@@ -194,7 +194,10 @@ describe("fast-allow bypasses found in pre-release review", () => {
     expect(fast("Measure-Command { Remove-Item -Recurse -Force C:\\Users }")).toBeNull();
     expect(fast("Get-ChildItem | ForEach-Object { Remove-Item -Recurse -Force $_ }")).toBeNull();
     expect(fast("Get-Content C:\\Users\\me\\.ssh\\id_rsa")).toBeNull();
-    expect(fast("Get-ChildItem C:\\src")).toBe("allow");
+    // Shipped defaults no longer fast-allow the file-touching cmdlets at all;
+    // only path-free ones remain, and a script block never rides even those.
+    expect(fast("Get-ChildItem C:\\src")).toBeNull();
+    expect(fast("Get-Process")).toBe("allow");
   });
 
   it("does not fast-allow a command that never returns", () => {
@@ -213,6 +216,117 @@ describe("the shipped gh pr merge rule", () => {
   it("sends a merge past branch protection (--admin) to the model", () => {
     expect(evaluateFastRules("gh pr merge 17 --repo octo-org/app --admin --squash", shipped)).toBeNull();
     expect(evaluateFastRules("gh pr merge 17 --squash --admin", shipped)).toBeNull();
+  });
+});
+
+describe("untrusted prefixes, wrapper flags and hook-bypass flags defer even under a permissive custom rule", () => {
+  // Structural tells are config-independent: this rule deliberately vouches
+  // for the bare verbs (and for a blanket rg) so every case below that still
+  // defers does so because of the command's shape, not the rule's wording.
+  const permissive: RulesConfig = {
+    fastDeny: [],
+    fastAllow: [
+      "^\\s*(?:sudo\\s+|doas\\s+)?(?:ls|cat|journalctl|cargo|git)\\b",
+      "^\\s*rg\\b",
+      pushFastAllowRule(["main", "master"]),
+    ],
+  };
+  const decide = (c: string) => evaluateFastRules(c, permissive)?.matched ?? null;
+
+  it("an env prefix outside the safe list defers; a safe one does not", () => {
+    for (const c of [
+      "FOO=1 ls -la",
+      "AWS_PROFILE=victim ls -la",
+      "RUSTC_WRAPPER=/tmp/evil cargo check",
+      "CDPATH=/tmp ls",
+      "PERL5LIB=/tmp ls",
+      "GIT_CONFIG_COUNT=1 git status",
+      "env -i TOKEN=x ls -la",
+      "sudo -p ls LD_PRELOAD=/tmp/evil.so ls",
+    ]) {
+      expect(decide(c)).toBeNull();
+    }
+    for (const c of ["NO_COLOR=1 ls -la", "RUST_LOG=info cargo check", "LC_ALL=C ls", "TZ=UTC ls"]) {
+      expect(decide(c)).toBe("allow");
+    }
+  });
+
+  it("sudo/doas flags defer unless inert; bare sudo still rides its read-only rule", () => {
+    for (const c of [
+      "sudo -E journalctl -u nginx",
+      "sudo --preserve-env=PATH ls -la",
+      "sudo -s",
+      "sudo -i ls",
+      "sudo -e /etc/sudoers",
+      "sudo -u bob ls -la",
+      "doas -u root cat /etc/os-release",
+      "doas -C /tmp/doas.conf ls -la",
+    ]) {
+      expect(decide(c)).toBeNull();
+    }
+    expect(decide("sudo journalctl -u nginx -n 50")).toBe("allow");
+    expect(decide("sudo -n journalctl -u nginx")).toBe("allow");
+  });
+
+  it("hook- and signature-skipping flags defer even where the verb is allowed", () => {
+    for (const c of [
+      "git commit --no-verify -m msg",
+      "git commit -n -m msg",
+      "git commit -am msg --no-verify",
+      "git commit --no-gpg-sign -m msg",
+      'git commit -nm"fix 1"',
+      'git commit -anm"feat: 2"',
+      "git commit -nm1",
+      "git -c commit.gpgsign=false commit -m msg",
+      "git push --no-verify origin feature",
+    ]) {
+      expect(decide(c)).toBeNull();
+    }
+    expect(decide("git commit -m msg")).toBe("allow");
+    expect(decide('git commit -m"no change"')).toBe("allow");
+    expect(decide('git commit -am"feat: notes"')).toBe("allow");
+    expect(decide("git commit -am msg")).toBe("allow");
+    expect(decide("git -c user.name=foo -c user.email=b@x commit -m msg")).toBe("allow");
+  });
+
+  it("a privilege wrapper never buys git's write verbs, bare sudo keeps its reads", () => {
+    for (const c of [
+      "sudo git commit -m msg",
+      "sudo git add src/",
+      "sudo git push origin feature",
+      "doas git commit -m msg",
+      "sudo -n git commit -m msg",
+    ]) {
+      expect(decide(c)).toBeNull();
+    }
+    expect(decide("sudo git status")).toBe("allow");
+    expect(decide("sudo git log --oneline")).toBe("allow");
+    expect(decide("sudo journalctl -u nginx -n 50")).toBe("allow");
+  });
+
+  it("a blanket user rg rule still cannot sweep hidden, followed or out-of-tree paths", () => {
+    expect(decide("rg foo src/")).toBe("allow");
+    expect(decide("rg -i -C3 TODO src/")).toBe("allow");
+    for (const c of [
+      "rg --hidden token",
+      "rg --no-ignore token src",
+      "rg --follow foo .",
+      "rg -L foo .",
+      "rg -uu token",
+      "rg foo ~",
+      "rg foo /home",
+      "rg foo ../other-repo",
+      "rg foo ./..",
+      "rg foo src/../.git",
+      "rg foo $WORKSPACE",
+      "rg --pre rm foo",
+      "rg -f pats.txt token",
+      "rg -z token .",
+      "rg -g '**/.env' token",
+      "rg --files-from paths.txt",
+    ]) {
+      expect(decide(c)).toBeNull();
+    }
   });
 });
 

@@ -570,7 +570,7 @@ export class AutoClassifier {
 
     // A line holding syntax the analyser does not fully model is never allowed
     // without the model: fast allow refuses it (its reasons are tells), and
-    // neither landed-script trust nor the cache below may vouch for it. The
+    // neither script provenance nor the cache below may vouch for it. The
     // deterministic denials still see it.
     const unmodelled = unmodelledConstructs(trimmed).length > 0;
 
@@ -611,19 +611,13 @@ export class AutoClassifier {
     }
 
     // 3. A script run gets judged on facts about the script, not on its name.
+    // Every recognized script run -- landed and plain included -- reaches the
+    // model with its capped content (or the withholding note) and the
+    // provenance line; `policy.trustLandedScripts` no longer skips this, and
+    // the truncation floor in `truncatedOutcome` still applies after the call.
     if (!fileContext) {
       const prov = scriptProvenance(trimmed, opts.cwd ?? process.cwd(), { maxChars: this.fileCharCap(), git: this.git, protectedBranches: this.config.policy.protectedBranches });
       if (prov) {
-        // Only a plain run of a landed script (no env prefix, no output
-        // redirect) is what the branch's review vouched for.
-        if (prov.landed && prov.plain && !unmodelled && this.config.policy.trustLandedScripts) {
-          this.stateManager.recordAllow(sessionId, trimmed, { exploratory: false });
-          return {
-            outcome: { decision: "allow", reason: `Landed script: ${prov.summary}`, consecutiveCount: 0, escalated: false },
-            source: "landed",
-            fileContext: { path: prov.path, content: "", provenance: prov.summary },
-          };
-        }
         fileContext = { path: prov.path, content: prov.content ?? "", provenance: prov.summary, truncated: prov.truncated, originalLength: prov.originalLength, withheldBytes: prov.withheldBytes };
       }
     }
