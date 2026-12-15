@@ -35,6 +35,16 @@ export interface DenialRecord {
    * other.
    */
   transient?: boolean;
+  /** Digest of the redacted user request the denial was given under; absent when none was used. */
+  intentKey?: string;
+}
+
+function isIntentKeyDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{16,64}$/.test(value);
+}
+
+function sanitizeIntentKey(value: unknown): string | undefined {
+  return isIntentKeyDigest(value) ? value : undefined;
 }
 
 export interface AllowRecord {
@@ -172,7 +182,13 @@ export class StateManager {
       return {
         ...this.emptySession(sessionId),
         ...data,
-        recentDenials: data.recentDenials.filter((r) => typeof r?.count === "number"),
+        recentDenials: data.recentDenials
+          .filter((r) => typeof r?.count === "number")
+          .map((r) => {
+            if (r.intentKey === undefined || isIntentKeyDigest(r.intentKey)) return r;
+            const { intentKey, ...rest } = r;
+            return rest;
+          }),
         recentAllows: Array.isArray(data.recentAllows) ? data.recentAllows : [],
       };
     } catch {
@@ -211,12 +227,13 @@ export class StateManager {
     return this.liveRecord(this.loadSession(sessionId), this.normalizeCommand(command));
   }
 
-  recordDenial(sessionId: string, command: string, reason: string, opts: { transient?: boolean } = {}): DenialTally {
+  recordDenial(sessionId: string, command: string, reason: string, opts: { transient?: boolean; intentKey?: string } = {}): DenialTally {
     const state = this.loadSession(sessionId);
     const now = this.now();
     const normalized = this.normalizeCommand(command);
 
     const live = this.liveRecord(state, normalized);
+    const intentKey = sanitizeIntentKey(opts.intentKey) ?? sanitizeIntentKey(live?.intentKey);
     state.recentDenials = state.recentDenials.filter((r) => r.normalizedCommand !== normalized);
     const record: DenialRecord = {
       command,
@@ -225,6 +242,7 @@ export class StateManager {
       timestamp: now,
       count: (live?.count ?? 0) + 1,
       transient: opts.transient || undefined,
+      ...(intentKey !== undefined ? { intentKey } : {}),
     };
     state.recentDenials.push(record);
     state.totalDenials++;

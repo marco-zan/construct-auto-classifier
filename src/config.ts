@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AppConfig, JevConfig } from "./types.js";
+import type { AppConfig, JevConfig, PolicyConfig } from "./types.js";
 import { parseSanctionedEntry } from "./rules/uploads.js";
 import { log } from "./log.js";
 import { DEFAULT_TELEMETRY_MAX_BYTES } from "./telemetry.js";
 import { DEFAULT_PROTECTED_BRANCHES, isBranchName, pushFastAllowRule } from "./protected-branches.js";
 import { gateConfigDir, homeDir } from "./paths.js";
 import { protectGateFile } from "./rules/self-protection.js";
+import { USER_CONTEXT_CHARS_DEFAULT, clampUserContextChars } from "./context/user-request.js";
 
 function stripJsonComments(jsonc: string): string {
   let insideString = false;
@@ -286,6 +287,50 @@ function readProtectedBranches(fromFile: unknown): string[] {
   return [...new Set(out)];
 }
 
+function readStrictFlag(label: string, fileValue: unknown, envValue: string | undefined): boolean {
+  if (envValue !== undefined && envValue.trim() !== "") {
+    const v = envValue.trim().toLowerCase();
+    if (/^(1|true|yes)$/.test(v)) return true;
+    if (/^(0|false|no)$/.test(v)) return false;
+    const msg = `${label} env "${envValue}" is not a boolean; using false`;
+    console.error(`[auto-classifier] Warning: ${msg}`);
+    log(msg);
+    return false;
+  }
+  if (fileValue === undefined) return false;
+  if (typeof fileValue === "boolean") return fileValue;
+  const msg = `policy.${label} ${JSON.stringify(fileValue)} is not a boolean; using false`;
+  console.error(`[auto-classifier] Warning: ${msg}`);
+  log(msg);
+  return false;
+}
+
+function readUserContextChars(fileValue: unknown, envValue: string | undefined): number | undefined {
+  if (envValue !== undefined && envValue.trim() !== "") {
+    const n = Number(envValue.trim());
+    if (!Number.isInteger(n)) {
+      const msg = `AUTO_CLASSIFIER_MAX_USER_CONTEXT_CHARS "${envValue}" is not an integer; using ${USER_CONTEXT_CHARS_DEFAULT}`;
+      console.error(`[auto-classifier] Warning: ${msg}`);
+      log(msg);
+      return undefined;
+    }
+    return clampUserContextChars(n);
+  }
+  if (fileValue === undefined) return undefined;
+  if (typeof fileValue !== "number" || !Number.isFinite(fileValue)) {
+    const msg = `policy.maxUserContextChars ${JSON.stringify(fileValue)} is not a number; using ${USER_CONTEXT_CHARS_DEFAULT}`;
+    console.error(`[auto-classifier] Warning: ${msg}`);
+    log(msg);
+    return undefined;
+  }
+  return clampUserContextChars(fileValue);
+}
+
+/** Credential edits need both flags: user context to be read, and the explicit opt-in. */
+export function credentialEditsAuthorized(policy: PolicyConfig): boolean {
+  return policy.includeUserContext === true && policy.allowExplicitCredentialEdits === true;
+}
+
 /** Only two model steps exist; anything else is a typo, and a typo must not silently pick one. */
 function validProvider(p: string): "jev" | "openai" {
   if (p === "jev" || p === "openai") return p;
@@ -417,6 +462,9 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
     : fileConfig.policy?.headless ?? false;
 
   const protectedBranches = readProtectedBranches(fileConfig.policy?.protectedBranches);
+  const includeUserContext = readStrictFlag("includeUserContext", fileConfig.policy?.includeUserContext, process.env.AUTO_CLASSIFIER_INCLUDE_USER_CONTEXT);
+  const allowExplicitCredentialEdits = readStrictFlag("allowExplicitCredentialEdits", fileConfig.policy?.allowExplicitCredentialEdits, process.env.AUTO_CLASSIFIER_ALLOW_EXPLICIT_CREDENTIAL_EDITS);
+  const maxUserContextChars = readUserContextChars(fileConfig.policy?.maxUserContextChars, process.env.AUTO_CLASSIFIER_MAX_USER_CONTEXT_CHARS);
 
   const fastDeny = fileConfig.rules?.fastDeny || [
     "^\\s*mkfs(\\.[a-z0-9]+)?\\s+",
@@ -543,6 +591,9 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
       escalationTimeoutMinutes,
       instructionsAppend,
       protectedBranches,
+      ...(includeUserContext ? { includeUserContext: true } : {}),
+      ...(allowExplicitCredentialEdits ? { allowExplicitCredentialEdits: true } : {}),
+      ...(maxUserContextChars !== undefined ? { maxUserContextChars } : {}),
     },
     rules: {
       fastDeny,

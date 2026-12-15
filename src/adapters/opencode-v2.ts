@@ -72,7 +72,8 @@ import { writeTelemetry } from "../telemetry.js";
 import { buildEditExcerpt } from "../classifier/prompt.js";
 import { isGateDataPath, isGatePath } from "../rules/self-protection.js";
 import { parsePatchTargets } from "../rules/patch.js";
-import type { DecisionOutcome } from "../types.js";
+import { extractCausalUserRequest, type CausalMessage } from "../context/user-request.js";
+import type { DecisionOutcome, UserRequestContext } from "../types.js";
 import { escalationBanner, stripIssuedBanner } from "./opencode.js";
 import { timeoutMessage } from "./agy-accept.js";
 
@@ -89,8 +90,17 @@ const GATED_ACTIONS = new Set(["shell", "bash", "read", "write", "edit", "multie
 
 const ESCALATION_PREFIX = "construct-auto-classifier:escalate:";
 
+/** What the user sees when a decision's own reason cited user-request context: never the reason itself. */
+const SCRUBBED_RESOURCE = "a gated call withheld by the classifier (user-context scrubbed)";
+const SCRUBBED_BANNER =
+  "construct-auto-classifier ESCALATION: cannot evaluate -- the gate's reason cited user-context it must not repeat. Inspect the tool call itself in the transcript before deciding, and approve only if YOU judge it safe.";
+const SCRUBBED_DENY_REASON = "construct-auto-classifier: denied (the reason cited user-context; withheld here)";
+const SCRUBBED_ESCALATION_NOTE = "construct-auto-classifier: this call needs a decision; its details cited user-context the gate must not repeat, so they are withheld here.";
+
 const DEFAULT_EXEC_CAP = 64;
 const DEFAULT_EXEC_TTL_MS = 60_000;
+/** How long resolving the user-request context may take before the call is judged without it. */
+const DEFAULT_USER_CONTEXT_TIMEOUT_MS = 1000;
 
 const DEFAULT_MAP_CAP = 200;
 const DEFAULT_PENDING_CAP = 64;
@@ -154,6 +164,13 @@ export interface V2Internals {
   executeCap?: number;
   /** Test seam: live-`execute` registration lifetime in ms. Lapse -> its nested gated calls fail closed again. */
   executeTtlMs?: number;
+  /** Test seam: ms to wait for the user-request context before judging the call without it. */
+  userContextTimeoutMs?: number;
+}
+
+/** Attaches the lazy user-request resolver to an evaluate options object. */
+function withUserRequest<T extends object>(base: T, resolveUserRequest: () => Promise<UserRequestContext | undefined>): T & { resolveUserRequest: () => Promise<UserRequestContext | undefined> } {
+  return { ...base, resolveUserRequest };
 }
 
 export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, internals?: V2Internals) {
@@ -161,6 +178,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
   const getClassifier = (): AutoClassifier => (classifier ??= new AutoClassifier());
   const pendingCapacity = internals?.pendingCapacity ?? DEFAULT_PENDING_CAP;
   const execTtlMs = Math.max(1, internals?.executeTtlMs ?? DEFAULT_EXEC_TTL_MS);
+  const userContextTimeoutMs = Math.max(1, internals?.userContextTimeoutMs ?? DEFAULT_USER_CONTEXT_TIMEOUT_MS);
 
   const decisions = new BoundedMap<DecisionOutcome>();
   /**
@@ -189,7 +207,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
    * the first matching evaluate). Timed-out entries leave this map in the
    * assert's finally, freeing capacity; late prompts move to `latePrompts`.
    */
-  const pendingEscalations = new Map<string, { nonce: string; banner: string; resource: string; timedOut: boolean; evaluated: boolean; promptID?: string }>();
+  const pendingEscalations = new Map<string, { nonce: string; banner: string; resource: string; timedOut: boolean; evaluated: boolean; promptID?: string; scrubbed?: boolean }>();
   /**
    * Timed-out escalations whose prompt may still surface late. Bounded, keyed
    * by the same triple; each entry's grace timer removes it and removes
@@ -301,20 +319,34 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
         }
       };
 
-      const requiredDirectory = async (sessionID: string): Promise<string> => {
-        let dir: string | undefined;
-        try {
-          const s = await ctx.session?.get?.({ sessionID });
-          const d = (s as any)?.location?.directory ?? (s as any)?.data?.location?.directory;
-          if (typeof d === "string" && d) dir = d;
-        } catch {
-          // Fail closed below.
-        }
-        if (!dir) {
-          throw new GateDeny("construct-auto-classifier: the session's working directory cannot be determined, so this call cannot be safely judged. Blocked (fail closed). Report this to the user.");
-        }
-        return dir;
-      };
+      /** Resolves to `p`'s value, or undefined if it fails or does not settle in `ms`. */
+      const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | undefined> =>
+        new Promise<T | undefined>((resolve) => {
+          let done = false;
+          const t = setTimeout(() => {
+            if (!done) {
+              done = true;
+              resolve(undefined);
+            }
+          }, ms);
+          trackTimer(t);
+          p.then(
+            (v) => {
+              if (!done) {
+                done = true;
+                fire(t);
+                resolve(v);
+              }
+            },
+            () => {
+              if (!done) {
+                done = true;
+                fire(t);
+                resolve(undefined);
+              }
+            },
+          );
+        });
 
       const denyTelemetry = (sessionID: string, callId: string, command: string, target: string | null, reason: string, cwd: string | undefined, tool: string) => {
         try {
@@ -340,20 +372,27 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
       };
 
       const enforce = (key: string, tool: string, callId: string, label: string, resource: string, outcome: DecisionOutcome): void => {
-        log(`${outcome.decision} ${callId} ${label}${outcome.decision === "allow" ? "" : ` -- ${(outcome.reason ?? "").slice(0, 160)}`}`);
+        // A reason that cited user-request context is never repeated in a log, an error or a prompt.
+        const scrub = outcome.scrubLogLabel === true;
+        const line = outcome.scrubLogLabel
+          ? `${outcome.decision} ${callId} [decision log scrubbed: user-context]`
+          : outcome.ephemeralReason
+            ? `${outcome.decision} ${callId} [reason withheld: user-context]`
+            : `${outcome.decision} ${callId} ${label}${outcome.decision === "allow" ? "" : ` -- ${(outcome.reason ?? "").slice(0, 160)}`}`;
+        log(line);
         decisions.set(key, outcome);
         if (outcome.decision === "deny") {
-          throw new GateDeny(outcome.reason || `construct-auto-classifier: denied ${tool}`);
+          throw new GateDeny(scrub ? SCRUBBED_DENY_REASON : outcome.reason || `construct-auto-classifier: denied ${tool}`);
         }
         if (outcome.decision !== "ask" && outcome.decision !== "force_ask") return;
         if (getClassifier().getConfig().policy.headless) {
           throw new GateDeny(
-            `${outcome.reason}\nThis machine is headless: nobody can answer a prompt here. Stop, and report to the user that this call needs their decision.`,
+            `${scrub ? SCRUBBED_ESCALATION_NOTE : outcome.reason}\nThis machine is headless: nobody can answer a prompt here. Stop, and report to the user that this call needs their decision.`,
           );
         }
         if (subscriptionDead) {
           throw new GateDeny(
-            `${outcome.reason}\nconstruct-auto-classifier: this host provides no event stream, so the gate cannot guarantee its escalation prompt times out. Blocked (fail closed). Ask the user to approve the call or to do it themselves.`,
+            `${scrub ? SCRUBBED_ESCALATION_NOTE : outcome.reason}\nconstruct-auto-classifier: this host provides no event stream, so the gate cannot guarantee its escalation prompt times out. Blocked (fail closed). Ask the user to approve the call or to do it themselves.`,
           );
         }
         if (pendingEscalations.has(key)) {
@@ -362,7 +401,14 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
         if (pendingEscalations.size >= pendingCapacity) {
           throw new GateDeny("construct-auto-classifier: too many escalations already await user decisions; this one cannot be safely queued. Blocked (fail closed). Report this to the user.");
         }
-        pendingEscalations.set(key, { nonce: randomBytes(12).toString("hex"), banner: noteBanner(escalationBanner(outcome)), resource, timedOut: false, evaluated: false });
+        pendingEscalations.set(key, {
+          nonce: randomBytes(12).toString("hex"),
+          banner: noteBanner(scrub ? SCRUBBED_BANNER : escalationBanner(outcome)),
+          resource: scrub ? SCRUBBED_RESOURCE : resource,
+          timedOut: false,
+          evaluated: false,
+          scrubbed: scrub,
+        });
       };
 
       const multieditExcerpt = (edits: unknown): string => {
@@ -408,8 +454,85 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
           }
           const key = callKey(sessionID, messageID, callId);
           const input = (p.input ?? {}) as Record<string, unknown>;
+          let sessionInfoP: Promise<any> | undefined;
+          const sessionInfo = () =>
+            (sessionInfoP ??= (async () => {
+              try {
+                return await ctx.session?.get?.({ sessionID });
+              } catch {
+                return undefined;
+              }
+            })());
           let workspaceP: Promise<string> | undefined;
-          const workspace = () => (workspaceP ??= requiredDirectory(sessionID));
+          const workspace = () =>
+            (workspaceP ??= (async () => {
+              const s = await sessionInfo();
+              const d = s?.location?.directory ?? s?.data?.location?.directory;
+              if (typeof d !== "string" || !d) {
+                throw new GateDeny("construct-auto-classifier: the session's working directory cannot be determined, so this call cannot be safely judged. Blocked (fail closed). Report this to the user.");
+              }
+              return d;
+            })());
+          // The user's request behind this call, resolved lazily and only if
+          // the classifier asks for it (policy.includeUserContext). Any doubt
+          // about the session, its transcript or this message's place in it
+          // yields no context at all.
+          let userRequestP: Promise<UserRequestContext | undefined> | undefined;
+          const resolveUserRequest = (): Promise<UserRequestContext | undefined> =>
+            (userRequestP ??= withTimeout(
+              (async (): Promise<UserRequestContext | undefined> => {
+                try {
+                  const s = await sessionInfo();
+                  if (!s || typeof s !== "object" || Array.isArray(s)) return undefined;
+                  let info: any = s;
+                  if (s.data !== undefined) {
+                    const d = s.data;
+                    if (!d || typeof d !== "object" || Array.isArray(d)) return undefined;
+                    info = d;
+                  }
+                  for (const p2 of [s.parentID, info.parentID]) {
+                    if (p2 !== undefined && p2 !== null && p2 !== "") return undefined;
+                  }
+                  if (info.id !== sessionID) return undefined;
+                  const dir = info.location?.directory;
+                  if (typeof dir !== "string" || !dir) return undefined;
+                  const contextFn = (ctx.session as any)?.context;
+                  if (typeof contextFn !== "function") return undefined;
+                  const raw = await contextFn.call(ctx.session, { sessionID });
+                  if (!Array.isArray(raw)) return undefined;
+                  const mapped: CausalMessage[] = [];
+                  for (const m of raw) {
+                    if (!m || typeof m !== "object") continue;
+                    const type = (m as any).type;
+                    if (typeof type !== "string" || !type) continue;
+                    const mid = typeof (m as any).id === "string" ? (m as any).id : undefined;
+                    if (type === "user") mapped.push({ type, messageID: mid, text: typeof (m as any).text === "string" ? (m as any).text : undefined });
+                    else if (type === "synthetic") mapped.push({ type, messageID: mid, synthetic: true });
+                    else if (type === "assistant") {
+                      const entry: CausalMessage = { type, messageID: mid };
+                      const finish = (m as any).finish;
+                      if (typeof finish === "string" && finish) entry.finish = finish;
+                      const content = (m as any).content;
+                      if (Array.isArray(content)) entry.hasToolCalls = content.some((part: any) => part && typeof part === "object" && part.type === "tool");
+                      mapped.push(entry);
+                    } else mapped.push({ type, messageID: mid });
+                  }
+                  // This call's own assistant message must appear exactly once.
+                  let anchored = false;
+                  for (const e of mapped) {
+                    if (e.messageID !== messageID) continue;
+                    if (anchored || e.type !== "assistant") return undefined;
+                    anchored = true;
+                  }
+                  if (!anchored) return undefined;
+                  const cap = getClassifier().getConfig().policy.maxUserContextChars;
+                  return extractCausalUserRequest(mapped, typeof cap === "number" && Number.isFinite(cap) ? { anchorMessageID: messageID, maxChars: cap } : { anchorMessageID: messageID });
+                } catch {
+                  return undefined;
+                }
+              })(),
+              userContextTimeoutMs,
+            ));
 
           // Self-protection on EVERY named target of EVERY attempt, unified diffs included.
           for (const target of v2FileTargets(tool, input)) {
@@ -433,7 +556,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
             } else {
               cwd = await workspace();
             }
-            const outcome = await getClassifier().evaluate(command, sessionID, undefined, { cwd, callId });
+            const outcome = await getClassifier().evaluate(command, sessionID, undefined, withUserRequest({ cwd, callId }, resolveUserRequest));
             enforce(key, tool, callId, `"${command.slice(0, 120).replace(/\n/g, " ")}"`, command.slice(0, 2000), outcome);
             return;
           }
@@ -458,7 +581,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
             if (tool === "write") content = input.content as string;
             else if (tool === "multiedit") content = multieditExcerpt(input.edits);
             else if (tool === "edit") content = buildEditExcerpt(input.oldString as string, input.newString as string);
-            const outcome = await getClassifier().evaluateFileOp(tool === "multiedit" ? "edit" : (tool as "read" | "write" | "edit"), filePath, sessionID, content, { cwd: ws, callId });
+            const outcome = await getClassifier().evaluateFileOp(tool === "multiedit" ? "edit" : (tool as "read" | "write" | "edit"), filePath, sessionID, content, withUserRequest({ cwd: ws, callId }, resolveUserRequest));
             enforce(key, tool, callId, filePath, filePath, outcome);
             return;
           }
@@ -467,7 +590,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
             const searchPath = typeof input.path === "string" && input.path ? input.path : undefined;
             const ws = await workspace();
             const pattern = typeof input.pattern === "string" && input.pattern ? input.pattern : undefined;
-            const outcome = await getClassifier().evaluateSearchScope(tool as "grep" | "glob" | "list", searchPath, sessionID, { cwd: ws, callId, pattern });
+            const outcome = await getClassifier().evaluateSearchScope(tool as "grep" | "glob" | "list", searchPath, sessionID, withUserRequest({ cwd: ws, callId, pattern }, resolveUserRequest));
             enforce(key, tool, callId, searchPath ?? "(session location)", `${pattern ?? "search"} in ${searchPath ?? "(session location)"}`, outcome);
             return;
           }
@@ -482,7 +605,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
               throw new GateDeny(`construct-auto-classifier: blocked -- ${tool} carries no recognizable file target; an unresolvable patch is never allowed.`);
             }
             const ws = await workspace();
-            const outcome = await getClassifier().evaluatePatch(patchText, sessionID, { cwd: ws, callId });
+            const outcome = await getClassifier().evaluatePatch(patchText, sessionID, withUserRequest({ cwd: ws, callId }, resolveUserRequest));
             enforce(key, tool, callId, "patch", patchTargets.join(", ").slice(0, 500) || "patch", outcome);
             return;
           }
@@ -536,7 +659,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
           }
           if (outcome.decision === "deny") {
             p.effect = "deny";
-            p.message = (outcome.reason ?? "construct-auto-classifier: denied").slice(0, 300);
+            p.message = (outcome.ephemeralReason || outcome.scrubLogLabel ? SCRUBBED_DENY_REASON : (outcome.reason ?? "construct-auto-classifier: denied")).slice(0, 300);
           }
           // allow/ask/force_ask: leave the host's resolved effect untouched.
         } catch (e) {
@@ -620,7 +743,9 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
             decisions.set(key, { decision: "deny", reason, consecutiveCount: 0, escalated: false, gateRaised: true });
             throw new GateDeny(reason);
           }
-          const reason = `construct-auto-classifier: the user did not approve this call${String((e as any)?.message ?? e ?? "") ? `: ${String((e as any)?.message ?? e ?? "").slice(0, 300)}` : ""}. Stop, and ask the user to approve it or to do it themselves.`;
+          const reason = entry.scrubbed
+            ? "construct-auto-classifier: the user did not approve this call. Stop, and ask the user to approve it or to do it themselves."
+            : `construct-auto-classifier: the user did not approve this call${String((e as any)?.message ?? e ?? "") ? `: ${String((e as any)?.message ?? e ?? "").slice(0, 300)}` : ""}. Stop, and ask the user to approve it or to do it themselves.`;
           denyNow(reason);
         } finally {
           if (timer) {

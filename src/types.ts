@@ -84,6 +84,12 @@ export interface PolicyConfig {
    * default branch. Default `["main", "master"]`.
    */
   protectedBranches?: string[];
+  /** Give the classifier the redacted user request that caused a call (default false). */
+  includeUserContext?: boolean;
+  /** With `includeUserContext`, allow a user-requested, metadata-only reviewed credential-file edit (default false). */
+  allowExplicitCredentialEdits?: boolean;
+  /** Character cap on the user-request block shown to the classifier (clamped; default 800). */
+  maxUserContextChars?: number;
 }
 
 export interface RulesConfig {
@@ -155,6 +161,26 @@ export interface GateFacts {
   sanctionedUploads?: string[];
   /** Where the command runs: cwd, its repository and remotes, where deleted paths land. */
   context?: CommandContext;
+  /** Redacted text of what the user asked for, when policy.includeUserContext is on. */
+  userRequest?: UserRequestContext;
+  /** Gate-verified metadata of a credential-file modification; its contents are never sent. */
+  credentialEdit?: CredentialEditFacts;
+}
+
+/** The user's request that led to a call: redacted user messages, possibly truncated. */
+export interface UserRequestContext {
+  messages: string[];
+  truncated?: boolean;
+}
+
+/** What the gate verified about a credential-file modification. */
+export interface CredentialEditFacts {
+  operation: string;
+  targets: string[];
+  destinationScope: string;
+  matchedUserReference: string;
+  actions: string[];
+  localChecks: { contentWithheld: boolean; byteLength?: number; hazardsDetected: string[] };
 }
 
 export interface AppConfig {
@@ -257,6 +283,13 @@ export interface DecisionOutcome {
    * `agy.alwaysProceedEscalations` says.
    */
   gateRaised?: boolean;
+  /**
+   * The reason cites (or may echo) user-request context: an adapter must not
+   * repeat it in logs or in telemetry beyond a fixed placeholder.
+   */
+  ephemeralReason?: boolean;
+  /** The whole decision concerns a credential file or secret read: its log label is scrubbed too. */
+  scrubLogLabel?: boolean;
 }
 
 export interface AgyToolCall {

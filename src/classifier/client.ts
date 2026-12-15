@@ -1,12 +1,31 @@
 import type { LlmConfig, ClassificationResult, FileContext, GateFacts, Usage } from "../types.js";
-import { buildSystemPrompt, buildUserPrompt } from "./prompt.js";
+import { buildSystemPrompt, buildUserPrompt, credentialEditSystemInstruction } from "./prompt.js";
 import { log } from "../log.js";
+
+/** Stands in for any log or reason text that could carry user-request or credential context. */
+export const SENSITIVE_LOG_NOTE = "(details withheld: sensitive classification context)";
+const SENSITIVE_UNREACHABLE_REASON = `LLM classification unreachable: no model answered (${SENSITIVE_LOG_NOTE})`;
+const SENSITIVE_UNPARSEABLE_REASON = `Denied: classifier reply unparseable (${SENSITIVE_LOG_NOTE})`;
 
 /** A reply that parsed into no verdict: the model answered, but not in the shape asked for. */
 class UnparseableReply extends Error {
   constructor(readonly verdict: { allow: false; reason: string }) {
     super(`unparseable reply: ${verdict.reason}`);
   }
+}
+
+/** A chat completion's content as one string: plain, or an array of text parts. */
+function normalizeContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  let out = "";
+  for (const part of content) {
+    if (typeof part === "string") out += part;
+    else if (part && typeof part === "object" && typeof part.text === "string" && (part.type === "text" || part.type === undefined || part.type === "output_text")) {
+      out += part.text;
+    }
+  }
+  return out.trim();
 }
 
 /** The verdict in a reply, or an `UnparseableReply` carrying the fail-closed deny `parseClassificationResponse` returns. */
@@ -53,7 +72,7 @@ export function parseClassificationResponse(rawContent: string): { allow: boolea
  * LlmClient is the production implementation; tests inject a scripted one.
  */
 export interface Classifier {
-  classify(command: string, fileContext?: FileContext, sessionId?: string, facts?: GateFacts): Promise<ClassificationResult>;
+  classify(command: string, fileContext?: FileContext, sessionId?: string, facts?: GateFacts, userContextChars?: number): Promise<ClassificationResult>;
 }
 
 /**
@@ -189,7 +208,7 @@ export class LlmClient implements Classifier {
         usage.output_tokens += json.usage?.completion_tokens ?? 0;
       }
 
-      const content = json.choices?.[0]?.message?.content;
+      const content = normalizeContent(json.choices?.[0]?.message?.content);
       if (!content) {
         throw new Error("Empty completion returned from LLM provider");
       }
@@ -200,9 +219,12 @@ export class LlmClient implements Classifier {
     }
   }
 
-  async classify(command: string, fileContext?: FileContext, sessionId?: string, facts?: GateFacts): Promise<ClassificationResult> {
-    const systemPrompt = buildSystemPrompt(this.config.instructionsAppend, this.config.sanctionedRemotes, this.config.protectedBranches);
-    const userPrompt = buildUserPrompt(command, fileContext, facts);
+  async classify(command: string, fileContext?: FileContext, sessionId?: string, facts?: GateFacts, userContextChars?: number): Promise<ClassificationResult> {
+    const systemPrompt = buildSystemPrompt(this.config.instructionsAppend, this.config.sanctionedRemotes, this.config.protectedBranches, credentialEditSystemInstruction(facts, userContextChars));
+    const userPrompt = buildUserPrompt(command, fileContext, facts, userContextChars);
+    // With user-request or credential context in the prompt, nothing a model or
+    // transport said may reach a log or a reason: it could echo that context.
+    const sensitive = !!(facts?.userRequest || facts?.credentialEdit);
     const timeout = this.config.timeoutMs || 15000;
     const total = this.config.totalTimeoutMs || 18000;
     const deadline = Date.now() + total;
@@ -222,7 +244,7 @@ export class LlmClient implements Classifier {
           return { allow: true, reason: triage.reason, source: "triage", usage };
         }
       } catch (triageErr) {
-        log(`triage model (${this.config.triageModel}) failed, asking primary: ${(triageErr as Error).message}`);
+        log(sensitive ? `triage model (${this.config.triageModel}) failed, asking primary ${SENSITIVE_LOG_NOTE}` : `triage model (${this.config.triageModel}) failed, asking primary: ${(triageErr as Error).message}`);
       }
     }
 
@@ -254,7 +276,7 @@ export class LlmClient implements Classifier {
         const e = err as Error;
         firstErr ??= e;
         if (e instanceof UnparseableReply) unparseable = e;
-        log(source === "llm" ? `primary model (${model}) failed: ${e.message}` : `fallback model (${model}) also failed: ${e.message}`);
+        log(sensitive ? `${source === "llm" ? "primary" : "fallback"} model (${model}) failed ${SENSITIVE_LOG_NOTE}` : source === "llm" ? `primary model (${model}) failed: ${e.message}` : `fallback model (${model}) also failed: ${e.message}`);
       }
     }
 
@@ -264,19 +286,19 @@ export class LlmClient implements Classifier {
     // chain that never got an answer at all is an outage (source "error"),
     // whose retry asks again.
     if (unparseable) {
-      return { ...unparseable.verdict, source: "llm", usage };
+      return { allow: false, reason: sensitive ? SENSITIVE_UNPARSEABLE_REASON : unparseable.verdict.reason, source: "llm", usage };
     }
     if (outOfTime || (firstErr && Date.now() >= deadline)) {
       return {
         allow: false,
-        reason: `LLM classification unreachable: no model answered within llm.totalTimeoutMs (${total} ms)${firstErr ? `; first failure: ${firstErr.message}` : ""}`,
+        reason: sensitive ? `${SENSITIVE_UNREACHABLE_REASON}; deadline ${total} ms passed` : `LLM classification unreachable: no model answered within llm.totalTimeoutMs (${total} ms)${firstErr ? `; first failure: ${firstErr.message}` : ""}`,
         source: "error",
         usage,
       };
     }
     return {
       allow: false,
-      reason: `LLM classification unreachable: ${firstErr?.message ?? "no model configured"}`,
+      reason: sensitive ? SENSITIVE_UNREACHABLE_REASON : `LLM classification unreachable: ${firstErr?.message ?? "no model configured"}`,
       source: "error",
       usage,
     };
