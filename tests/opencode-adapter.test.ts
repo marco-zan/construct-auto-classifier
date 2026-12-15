@@ -108,11 +108,11 @@ describe("opencode adapter: file tools (read/write/edit)", () => {
     expect(llm.calls.length).toBe(0);
   });
 
-  it("denies a write targeting a credential-looking path with no model call", async () => {
+  it("sends a write targeting a credential-looking path to the model", async () => {
     const llm = new FakeLlm();
     const { hooks } = harness(llm);
-    await expect(fileOp(hooks, "c1", "write", "/home/x/.ssh/authorized_keys", { content: "ssh-ed25519 AAAA..." })).rejects.toThrow(/credential-looking path/);
-    expect(llm.calls.length).toBe(0);
+    await expect(fileOp(hooks, "c1", "write", "/home/x/.ssh/authorized_keys", { content: "ssh-ed25519 AAAA..." })).rejects.toThrow();
+    expect(llm.calls.length).toBe(1);
   });
 
   it("allows an edit inside the session's workspace with no model call", async () => {

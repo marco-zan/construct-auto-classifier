@@ -5,13 +5,14 @@ import path from "node:path";
 
 // mock.module is process-wide in bun, so the replacement delegates to the real
 // implementation unless `failing` is set, which makes other test files immune.
-const real = await import("../src/rules/secret-read.js");
+const real = { ...(await import("../src/rules/secret-read.js")) };
+const realAssess = real.assessShellSecretRead;
 let failing = false;
 mock.module("../src/rules/secret-read.js", () => ({
   ...real,
   assessShellSecretRead: (command: string, cwd?: string) => {
     if (failing) throw new Error("boom");
-    return real.assessShellSecretRead(command, cwd);
+    return realAssess(command, cwd);
   },
 }));
 
@@ -24,8 +25,8 @@ afterEach(() => {
   failing = false;
 });
 
-describe("secret-read helper failure fails safe", () => {
-  it("falls back to visibleSecretReference: judged with context, never cached, static reason", async () => {
+describe("secret-read helper failure", () => {
+  it("on a throw there is no direct-dump verdict: the command proceeds normally (cache, static reason)", async () => {
     failing = true;
     let calls = 0;
     const llm = { classify: async () => (calls++, { allow: true, reason: "because SENTINEL_USER_TEXT_42", source: "llm" as const }) };
@@ -40,8 +41,7 @@ describe("secret-read helper failure fails safe", () => {
     expect(first.reason).toBe("Allowed by security classifier (user-request context considered)");
     expect(first.ephemeralReason).toBe(true);
     expect(second.decision).toBe("allow");
-    expect(calls).toBe(2);
-    expect(state.loadSession("s1").recentAllows).toHaveLength(0);
+    expect(calls).toBe(1);
     fs.rmSync(cwd, { recursive: true, force: true });
   });
 });

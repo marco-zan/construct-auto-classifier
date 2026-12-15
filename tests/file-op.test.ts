@@ -76,13 +76,12 @@ describe("AutoClassifier.evaluateFileOp: write/edit", () => {
     expect(llm.calls.length).toBe(0);
   });
 
-  it("denies a write to a credential-looking path with no model call", async () => {
+  it("sends a write to a credential-looking path to the model, never fast-allowed", async () => {
     const llm = new FakeLlm();
     const c = build(llm);
     const out = await c.evaluateFileOp("write", "/home/x/.ssh/authorized_keys", "s", "ssh-ed25519 AAAA...");
     expect(out.decision).toBe("deny");
-    expect(out.reason).toContain("credential-looking path");
-    expect(llm.calls.length).toBe(0);
+    expect(llm.calls.length).toBe(1);
   });
 
   it("allows an edit inside the workspace with no model call, resolving symlinks and ..", async () => {

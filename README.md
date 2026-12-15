@@ -385,14 +385,16 @@ Example configuration:
 }
 ```
 
-#### `policy.includeUserContext`
+#### `policy.includeUserContext` and `policy.blockSecretDumps`
 
-When `true` (OpenCode V2 adapter), a bounded, redacted copy of the user's own request (`policy.maxUserContextChars`) is sent to the model with each call. Credential handling stays layered:
+The decision is four steps, in order:
 
-- A **direct dump** of a credential or secret file (`cat`, `head`, `base64`, `sudo cat`, … on such a path) is hard-denied before the model, and the user's request is not read. The user asking for it does not authorize it.
-- A command that only **references** a credential path without mutating it (for example `stat`, `ls -l` or `grep -c` on a key file) keeps the same bounded, redacted user-request context, and the file's contents are still withheld from the model. Its allow and deny reasons are static strings, so nothing the user wrote reaches the log or telemetry.
-- The allow cache is still bypassed for such commands: every attempt is judged afresh.
-- A credential **mutation** is judged on metadata only (and is blocked unless `policy.allowExplicitCredentialEdits` is also on).
+1. **Fast rules** — `rules.fastDeny` / `rules.fastAllow`.
+2. **Upload / exfil check and self-protection** — an unsanctioned upload and any touch of the gate's own files are refused.
+3. **Direct-dump deny** — `cat`, `head`, `tail`, `base64`, `sudo cat`, … on a credential or secret file is refused locally, before the model and without reading the user's request. Asking for it does not authorize it. On by default whatever `includeUserContext` says; `policy.blockSecretDumps: false` turns it off.
+4. **The model, with context** — everything else goes to the model. With `includeUserContext: true` it also gets a bounded, redacted copy of the user's request (`policy.maxUserContextChars`), and nothing the user wrote reaches the log or telemetry (static allow/deny reasons).
+
+This is **stricter than the Claude Code baseline by design**. All other credential handling is intentionally removed per user decision: commands that touch credential paths (`ssh -i`, `stat`, `grep -f`, a write to a key file) are judged by the model like any other command, with the same cache. File contents of credential files stay withheld from the model. A write, edit or patch to a credential-looking path is never fast-allowed by workspace membership, and `read` or search of such a path is still denied. `policy.allowExplicitCredentialEdits` is accepted and ignored.
 
 ### Machine-local overlay
 

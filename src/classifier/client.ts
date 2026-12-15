@@ -1,5 +1,5 @@
 import type { LlmConfig, ClassificationResult, FileContext, GateFacts, Usage } from "../types.js";
-import { buildSystemPrompt, buildUserPrompt, credentialEditSystemInstruction } from "./prompt.js";
+import { buildSystemPrompt, buildUserPrompt } from "./prompt.js";
 import { log } from "../log.js";
 
 /** Stands in for any log or reason text that could carry user-request or credential context. */
@@ -220,11 +220,11 @@ export class LlmClient implements Classifier {
   }
 
   async classify(command: string, fileContext?: FileContext, sessionId?: string, facts?: GateFacts, userContextChars?: number): Promise<ClassificationResult> {
-    const systemPrompt = buildSystemPrompt(this.config.instructionsAppend, this.config.sanctionedRemotes, this.config.protectedBranches, credentialEditSystemInstruction(facts, userContextChars));
+    const systemPrompt = buildSystemPrompt(this.config.instructionsAppend, this.config.sanctionedRemotes, this.config.protectedBranches);
     const userPrompt = buildUserPrompt(command, fileContext, facts, userContextChars);
     // With user-request or credential context in the prompt, nothing a model or
     // transport said may reach a log or a reason: it could echo that context.
-    const sensitive = !!(facts?.userRequest || facts?.credentialEdit);
+    const sensitive = !!facts?.userRequest;
     const timeout = this.config.timeoutMs || 15000;
     const total = this.config.totalTimeoutMs || 18000;
     const deadline = Date.now() + total;

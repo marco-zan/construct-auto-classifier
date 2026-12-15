@@ -225,18 +225,20 @@ describe("OpenCode write/edit: the workspace is judged where the write lands", (
 });
 
 describe("OpenCode: a link to a secret or to the gate is refused like the thing itself", () => {
-  it("read, write and patch of a link to a credential file are denied with no model call", async () => {
+  it("a read of a link to a credential file is denied with no model call; a write or patch goes to the model", async () => {
     const d = fixture();
     link(path.join(d.home, ".ssh", "id_ed25519"), path.join(d.ws, "k"));
     const llm = new FakeLlm();
     const c = build(llm, d);
     const read = await c.evaluateFileOp("read", "k", "s", undefined, { cwd: d.ws });
     expect(read.decision).toBe("deny");
+    expect(llm.calls.length).toBe(0);
+    // Credential-path writes and patches are no longer refused locally and never fast-allowed: the model judges them.
     const write = await c.evaluateFileOp("write", path.join(d.ws, "k"), "s", "x", { cwd: d.ws });
     expect(write.decision).toBe("deny");
     const patched = await c.evaluatePatch(patchFor("k"), "s", { cwd: d.ws });
     expect(patched.decision).toBe("deny");
-    expect(llm.calls.length).toBe(0);
+    expect(llm.calls.length).toBe(2);
   });
 
   it("a search scoped through a link into a credential directory is denied", async () => {

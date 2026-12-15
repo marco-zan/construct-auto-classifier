@@ -326,10 +326,6 @@ function readUserContextChars(fileValue: unknown, envValue: string | undefined):
   return clampUserContextChars(fileValue);
 }
 
-/** Credential edits need both flags: user context to be read, and the explicit opt-in. */
-export function credentialEditsAuthorized(policy: PolicyConfig): boolean {
-  return policy.includeUserContext === true && policy.allowExplicitCredentialEdits === true;
-}
 
 /** Only two model steps exist; anything else is a typo, and a typo must not silently pick one. */
 function validProvider(p: string): "jev" | "openai" {
@@ -463,7 +459,8 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
 
   const protectedBranches = readProtectedBranches(fileConfig.policy?.protectedBranches);
   const includeUserContext = readStrictFlag("includeUserContext", fileConfig.policy?.includeUserContext, process.env.AUTO_CLASSIFIER_INCLUDE_USER_CONTEXT);
-  const allowExplicitCredentialEdits = readStrictFlag("allowExplicitCredentialEdits", fileConfig.policy?.allowExplicitCredentialEdits, process.env.AUTO_CLASSIFIER_ALLOW_EXPLICIT_CREDENTIAL_EDITS);
+  // allowExplicitCredentialEdits is accepted and ignored (back-compat). blockSecretDumps is on unless explicitly false.
+  const blockSecretDumps = fileConfig.policy?.blockSecretDumps !== false;
   const maxUserContextChars = readUserContextChars(fileConfig.policy?.maxUserContextChars, process.env.AUTO_CLASSIFIER_MAX_USER_CONTEXT_CHARS);
 
   const fastDeny = fileConfig.rules?.fastDeny || [
@@ -592,7 +589,7 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
       instructionsAppend,
       protectedBranches,
       ...(includeUserContext ? { includeUserContext: true } : {}),
-      ...(allowExplicitCredentialEdits ? { allowExplicitCredentialEdits: true } : {}),
+      ...(blockSecretDumps ? {} : { blockSecretDumps: false }),
       ...(maxUserContextChars !== undefined ? { maxUserContextChars } : {}),
     },
     rules: {

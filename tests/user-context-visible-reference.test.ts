@@ -51,7 +51,7 @@ const rows = (): any[] => (fs.existsSync(telemetry) ? fs.readFileSync(telemetry,
 const keyPath = () => path.join(home, ".ssh", "id_rsa");
 const STAT_CMD = () => `stat ${keyPath()}`;
 
-describe("visibleSecretReference keeps user-request context", () => {
+describe("credential-touching commands are judged by the model with user context", () => {
   it("1. stat on a credential path reaches the classifier with userRequest; allow reason is static and scrubbed", async () => {
     const llm = new Recorder(true);
     const { clf } = make(llm);
@@ -71,15 +71,15 @@ describe("visibleSecretReference keeps user-request context", () => {
     expect(prompt).not.toContain("ghp_1234567890abcdef123456");
   });
 
-  it("2. same stat twice: no cache hit, no recorded allow context, prior denial cleared", async () => {
+  it("2. same stat twice: ordinary cache behaviour, prior denial cleared", async () => {
     const llm = new Recorder(true);
     const { clf, state } = make(llm);
     state.recordDenial("s1", STAT_CMD(), "earlier", {});
     await clf.evaluate(STAT_CMD(), "s1", undefined, ctx("uptime please"));
     await clf.evaluate(STAT_CMD(), "s1", undefined, ctx("uptime please"));
-    expect(llm.calls.length).toBe(2);
+    expect(llm.calls.length).toBe(1);
     expect(state.recentDenial("s1", STAT_CMD())).toBeUndefined();
-    expect(state.loadSession("s1").recentAllows).toHaveLength(0);
+    expect(state.loadSession("s1").recentAllows).toHaveLength(1);
   });
 
   it("3. denial: static reason, ephemeral, intentKey; same request retries, new request rerolls", async () => {
@@ -117,33 +117,39 @@ describe("visibleSecretReference keeps user-request context", () => {
     }
   });
 
-  it("5. flag off: no resolution, cat not secret-read-intercepted, same stat caches normally", async () => {
+  it("5. flag off: no resolution; the direct-dump deny is still on; blockSecretDumps false sends it to the model", async () => {
     const llm = new Recorder(true);
     const { clf } = make(llm, {});
     let resolved = 0;
     const o = { cwd: home, resolveUserRequest: async () => (resolved++, { messages: ["x"] }) };
-    await clf.evaluate(`cat ${keyPath()}`, "s1", undefined, o);
-    expect(rows().some((r) => r.source === "secret-read")).toBe(false);
+    const dump = await clf.evaluate(`cat ${keyPath()}`, "s1", undefined, o);
+    expect(dump.decision).toBe("deny");
+    expect(rows().some((r) => r.source === "secret-read")).toBe(true);
+    expect(llm.calls.length).toBe(0);
     await clf.evaluate(STAT_CMD(), "s2", undefined, o);
-    const before = llm.calls.length;
     const again = await clf.evaluate(STAT_CMD(), "s2", undefined, o);
     expect(resolved).toBe(0);
-    expect(llm.calls.length).toBe(before);
+    expect(llm.calls.length).toBe(1);
     expect(again.decision).toBe("allow");
+    const off = make(llm, { blockSecretDumps: false });
+    await off.clf.evaluate(`cat ${keyPath()}`, "s3", undefined, o);
+    expect(llm.calls.length).toBe(2);
   });
 
-  it("6. unauthorized credential mutation stays blocked with no model call", async () => {
+  it("6. ssh -i and a redirect into a credential file reach the model with context (no local block)", async () => {
     const llm = new Recorder(true);
     const { clf } = make(llm);
-    const out = await clf.evaluate(`echo hi > ${keyPath()}`, "s1", undefined, ctx("update my key"));
-    expect(out.decision).toBe("deny");
-    expect(llm.calls.length).toBe(0);
     const ssh = await clf.evaluate(`ssh -i ${keyPath()} host.example uptime`, "s2", undefined, ctx("connect"));
-    expect(ssh.decision).toBe("deny");
-    expect(llm.calls.length).toBe(0);
+    expect(ssh.decision).toBe("allow");
+    expect(llm.calls.length).toBe(1);
+    expect(llm.calls[0]!.facts?.userRequest).toBeDefined();
+    const wr = await clf.evaluate(`echo hi > ${keyPath()}`, "s1", undefined, ctx("update my key"));
+    expect(wr.decision).toBe("allow");
+    expect(llm.calls.length).toBe(2);
+    expect(llm.calls[1]!.facts?.userRequest).toBeDefined();
   });
 
-  it("7. another non-dump reference (grep -c) is never cached and its allow reason is scrubbed", async () => {
+  it("7. a grep -c reference is cached like any command and its allow reason is scrubbed", async () => {
     const llm = new Recorder(true);
     const { clf } = make(llm);
     const cmd = `grep -c foo ${keyPath()}`;
@@ -151,7 +157,7 @@ describe("visibleSecretReference keeps user-request context", () => {
     await clf.evaluate(cmd, "s1", undefined, ctx("copy a.txt"));
     expect(first.decision).toBe("allow");
     expect(first.ephemeralReason).toBe(true);
-    expect(llm.calls.length).toBe(2);
+    expect(llm.calls.length).toBe(1);
   });
 
   it("8. grep -f on a credential file: content withheld, never in the prompt, allow not downgraded", async () => {

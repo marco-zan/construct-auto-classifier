@@ -86,8 +86,10 @@ export interface PolicyConfig {
   protectedBranches?: string[];
   /** Give the classifier the redacted user request that caused a call (default false). */
   includeUserContext?: boolean;
-  /** With `includeUserContext`, allow a user-requested, metadata-only reviewed credential-file edit (default false). */
+  /** Deprecated and ignored: credential edits are judged by the model like any other command. */
   allowExplicitCredentialEdits?: boolean;
+  /** Hard-deny a direct dump of a credential or secret file before the model (default true; only an explicit false disables). */
+  blockSecretDumps?: boolean;
   /** Character cap on the user-request block shown to the classifier (clamped; default 800). */
   maxUserContextChars?: number;
 }
@@ -163,24 +165,12 @@ export interface GateFacts {
   context?: CommandContext;
   /** Redacted text of what the user asked for, when policy.includeUserContext is on. */
   userRequest?: UserRequestContext;
-  /** Gate-verified metadata of a credential-file modification; its contents are never sent. */
-  credentialEdit?: CredentialEditFacts;
 }
 
 /** The user's request that led to a call: redacted user messages, possibly truncated. */
 export interface UserRequestContext {
   messages: string[];
   truncated?: boolean;
-}
-
-/** What the gate verified about a credential-file modification. */
-export interface CredentialEditFacts {
-  operation: string;
-  targets: string[];
-  destinationScope: string;
-  matchedUserReference: string;
-  actions: string[];
-  localChecks: { contentWithheld: boolean; byteLength?: number; hazardsDetected: string[] };
 }
 
 export interface AppConfig {

@@ -1,4 +1,4 @@
-import { loadConfig, credentialEditsAuthorized } from "./config.js";
+import { loadConfig } from "./config.js";
 import { evaluateFastRules, DEFAULT_SCRATCH_WRITE_ROOTS } from "./rules/fast-rules.js";
 import { unmodelledConstructs } from "./rules/command-shape.js";
 import { isGateDataPath, isGatePath, isSecretSearchScope, isSecretTarget, searchScopeCovers } from "./rules/self-protection.js";
@@ -15,14 +15,13 @@ import { writeTelemetry, snippetOf } from "./telemetry.js";
 import { detectInjectionAttempt } from "./rules/injection-detection.js";
 import { checkUploads, parseSanctioned, type SanctionedEntry } from "./rules/uploads.js";
 import { buildCommandContext } from "./context/command-context.js";
-import { USER_CONTEXT_CHARS_DEFAULT, clampUserContextChars, formatUserRequestContext, isCompleteUserRequestContext, userRequestIntentKey } from "./context/user-request.js";
-import { checkCredentialFileEdit, classifyShellCredentialMutation, type FileCredentialResult, type ShellCredentialResult } from "./rules/credential-edit.js";
+import { USER_CONTEXT_CHARS_DEFAULT, clampUserContextChars, formatUserRequestContext, userRequestIntentKey } from "./context/user-request.js";
 import { assessShellSecretRead } from "./rules/secret-read.js";
 import { VERSION } from "./version.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { AppConfig, CredentialEditFacts, DecisionOutcome, ClassificationResult, FileContext, GateFacts, UserRequestContext } from "./types.js";
+import type { AppConfig, DecisionOutcome, ClassificationResult, FileContext, GateFacts, UserRequestContext } from "./types.js";
 
 export * from "./types.js";
 export { loadConfig } from "./config.js";
@@ -87,28 +86,8 @@ export const CHAT_PROMPT_FILE_CHARS = 8000;
 
 const USER_CTX_ALLOW_REASON = "Allowed by security classifier (user-request context considered)";
 const USER_CTX_DENY_REASON = "Denied by security classifier (user-request context considered)";
-const CREDENTIAL_TELEMETRY_COMMAND = "[credential-file modification: command withheld]";
-const CREDENTIAL_LABEL = "[credential-file modification judged from gate-verified metadata and the user's request]";
-const CREDENTIAL_ALLOW_REASON = "Allowed: user-requested credential-file modification (metadata-only review)";
-const CREDENTIAL_DENY_REASON = "Denied: credential-file modification not authorized by the user's request";
 const SECRET_READ_DENY_REASON = "Blocked: direct dump of a credential or secret file; the user's request cannot authorize printing secret contents";
 const SECRET_READ_TELEMETRY_COMMAND = "[secret read attempt: command withheld]";
-
-/** A `.git` entry (directory, file or link) in the path's ancestry, or any doubt about it, counts as a worktree. */
-function hasGitAncestor(absPath: string): boolean {
-  let cur = path.dirname(absPath);
-  for (;;) {
-    try {
-      const st = fs.lstatSync(path.join(cur, ".git"));
-      if (st.isDirectory() || st.isFile() || st.isSymbolicLink()) return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return true;
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return false;
-    cur = parent;
-  }
-}
 
 /** A short hash of everything a model verdict was given, the key a remembered allow must match. */
 function shownKey(shown: Record<string, unknown>): string {
@@ -208,59 +187,8 @@ export class AutoClassifier {
     return formatUserRequestContext(userRequest, this.userContextChars());
   }
 
-  private credentialUsableContext(userRequest: UserRequestContext | undefined): userRequest is UserRequestContext {
-    return !!userRequest && isCompleteUserRequestContext(userRequest, this.userContextChars());
-  }
-
   private scrubKey(command: string): string {
     return `sha256:${crypto.createHash("sha256").update(command).digest("hex").slice(0, 32)}`;
-  }
-
-  private shellCredentialPrecheck(command: string, cwd: string | undefined, userRequest: UserRequestContext | undefined, authorized: boolean): ShellCredentialResult {
-    let res: ShellCredentialResult;
-    try {
-      res = classifyShellCredentialMutation({ command, cwd, userRequest, allowExplicitCredentialEdits: authorized, inGitWorktree: false });
-    } catch {
-      return { kind: "blocked", targets: [], reason: "credential_precheck_error", scrubbedKey: this.scrubKey(command) };
-    }
-    if (res.kind === "eligible" && res.facts.targets.some((t) => hasGitAncestor(t))) {
-      return { kind: "blocked", targets: res.facts.targets, reason: "git_worktree_destination", scrubbedKey: this.scrubKey(command) };
-    }
-    return res;
-  }
-
-  private fileCredentialPrecheck(tool: "write" | "edit" | "patch", targets: string[], rawContent: string, cwd: string | undefined, userRequest: UserRequestContext | undefined, authorized: boolean): FileCredentialResult {
-    let res: FileCredentialResult;
-    try {
-      res = checkCredentialFileEdit({ tool, targets, rawContent, cwd, userRequest, allowExplicitCredentialEdits: authorized, inGitWorktree: false });
-    } catch {
-      return { kind: "blocked", reason: "credential_precheck_error" };
-    }
-    if (res.kind === "eligible" && res.facts.targets.some((t) => hasGitAncestor(t))) {
-      return { kind: "blocked", reason: "git_worktree_destination" };
-    }
-    return res;
-  }
-
-  private async resolveViaModelCredential(scrubbedKey: string, facts: CredentialEditFacts, userRequest: UserRequestContext, sessionId: string, cwd: string | undefined, fileContext?: FileContext): Promise<Decided> {
-    const prior = this.stateManager.recentDenial(sessionId, scrubbedKey);
-    if (prior && !prior.transient && !this.shouldReroll(userRequest, prior.intentKey)) {
-      return { outcome: this.modelDenial(sessionId, scrubbedKey, { allow: false, reason: prior.reason, source: prior.transient ? "error" : "llm" }, { reasonOverride: CREDENTIAL_DENY_REASON, ephemeral: true, scrub: true, intentKey: userRequestIntentKey(userRequest) }), source: "credential-retry", scrub: true };
-    }
-    const result = await this.llmClient.classify(CREDENTIAL_LABEL, fileContext, sessionId, { userRequest, credentialEdit: facts }, this.userContextChars());
-    const truncatedOutcome = this.truncatedOutcome(fileContext, result, true);
-    if (truncatedOutcome) {
-      return { outcome: { ...truncatedOutcome, scrubLogLabel: true }, source: "truncated", usage: result.usage, jev: sanitizeJev(result.jev, true), scrub: true };
-    }
-    if (result.allow) {
-      this.stateManager.recordAllow(sessionId, scrubbedKey, { exploratory: false });
-      return { outcome: { decision: "allow", reason: CREDENTIAL_ALLOW_REASON, consecutiveCount: 0, escalated: false, ephemeralReason: true, scrubLogLabel: true }, source: result.source, usage: result.usage, jev: sanitizeJev(result.jev, true), scrub: true };
-    }
-    return { outcome: this.modelDenial(sessionId, scrubbedKey, result, { reasonOverride: CREDENTIAL_DENY_REASON, ephemeral: true, scrub: true, intentKey: userRequestIntentKey(userRequest) }), source: result.source, usage: result.usage, jev: sanitizeJev(result.jev, true), scrub: true };
-  }
-
-  private credentialBlocked(sessionId: string, key: string): Decided {
-    return { outcome: { ...this.refuseByRule(sessionId, key, CREDENTIAL_DENY_REASON), scrubLogLabel: true }, source: "credential-blocked", scrub: true };
   }
 
   async evaluate(
@@ -280,7 +208,7 @@ export class AutoClassifier {
       writeTelemetry(this.config.telemetry, {
         id: opts.callId ?? "",
         session: sessionId,
-        command: decided.telemetryCommand ?? (decided.scrub ? CREDENTIAL_TELEMETRY_COMMAND : command.trim()),
+        command: decided.telemetryCommand ?? (decided.scrub ? SECRET_READ_TELEMETRY_COMMAND : command.trim()),
         file_path: decided.scrub ? null : (decided.fileContext?.path ?? null),
         file_snippet: decided.scrub ? null : snippetOf(decided.fileContext),
         decision: decided.outcome.decision,
@@ -338,13 +266,13 @@ export class AutoClassifier {
   ): Promise<DecisionOutcome> {
     const started = Date.now();
     const decided = await this.decideFileOp(tool, filePath, sessionId, content, opts);
-    const injectionPattern = decided.scrub ? null : (detectInjectionAttempt(`${tool} ${filePath}`) ?? detectInjectionAttempt(decided.fileContext?.content ?? ""));
+    const injectionPattern = detectInjectionAttempt(`${tool} ${filePath}`) ?? detectInjectionAttempt(decided.fileContext?.content ?? "");
     writeTelemetry(this.config.telemetry, {
       id: opts.callId ?? "",
       session: sessionId,
-      command: decided.scrub ? CREDENTIAL_TELEMETRY_COMMAND : `${tool} ${filePath}`,
-      file_path: decided.scrub ? null : filePath,
-      file_snippet: decided.scrub ? null : snippetOf(decided.fileContext),
+      command: `${tool} ${filePath}`,
+      file_path: filePath,
+      file_snippet: snippetOf(decided.fileContext),
       decision: decided.outcome.decision,
       source: decided.source,
       reason: decided.outcome.reason ?? "",
@@ -386,19 +314,6 @@ export class AutoClassifier {
     if (isGatePath(filePath, opts.cwd)) {
       return { outcome: this.refuseByRule(sessionId, key, `${tool} targets the classifier's own gate (${filePath})`), source: "protected-deny" };
     }
-    if (fileCredMut) {
-      if (credentialEditsAuthorized(this.config.policy) && !this.sensitiveInWorkspace(filePath, opts.cwd)) {
-        const credUserRequest = await this.userRequestMemo(opts)();
-        const cred = this.fileCredentialPrecheck(tool, [filePath], content ?? "", opts.cwd, credUserRequest, true);
-        if (cred.kind === "eligible" && cred.facts.actions && cred.facts.actions.length > 0 && this.credentialUsableContext(credUserRequest)) {
-          const placeholder: FileContext = { path: CREDENTIAL_LABEL, content: "[withheld: credential-file change]", kind: "file-write", executed: false };
-          return this.resolveViaModelCredential(this.scrubKey(key), cred.facts, credUserRequest, sessionId, opts.cwd, placeholder);
-        }
-        return this.credentialBlocked(sessionId, this.scrubKey(key));
-      }
-      return { outcome: this.refuseByRule(sessionId, key, `${tool} targets a credential-looking path (${filePath})`), source: "protected-deny" };
-    }
-
     // Inside the workspace, the places a write changes what runs or who is
     // trusted (harness and MCP config, git internals and hooks, CI workflows)
     // escalate to the operator with no model call, exactly as agy's file
@@ -644,9 +559,8 @@ export class AutoClassifier {
     }
 
     for (const target of targets) {
-      if (isGatePath(target, opts.cwd) || isSecretTarget(target, opts.cwd)) {
-        const why = isGatePath(target, opts.cwd) ? "the classifier's own gate" : "a credential-looking path";
-        return { outcome: this.refuseByRule(sessionId, key, `patch targets ${why} (${target})`), source: "protected-deny", targets };
+      if (isGatePath(target, opts.cwd)) {
+        return { outcome: this.refuseByRule(sessionId, key, `patch targets the classifier's own gate (${target})`), source: "protected-deny", targets };
       }
     }
     for (const target of targets) {
@@ -656,7 +570,7 @@ export class AutoClassifier {
       }
     }
 
-    const allDeterministicallyAllowed = targets.every((target) => !this.isSensitiveTarget(target, opts.cwd) && this.placeWrite(target, opts.cwd) !== null);
+    const allDeterministicallyAllowed = targets.every((target) => !isSecretTarget(target, opts.cwd) && !this.isSensitiveTarget(target, opts.cwd) && this.placeWrite(target, opts.cwd) !== null);
     if (allDeterministicallyAllowed) {
       return {
         outcome: { decision: "allow", reason: `patch touches only workspace/scratch targets (${targets.join(", ")})`, consecutiveCount: 0, escalated: false },
@@ -747,18 +661,9 @@ export class AutoClassifier {
     // deterministic denials still see it.
     const unmodelled = unmodelledConstructs(trimmed).length > 0;
 
-    // A line that modifies a credential file is judged by metadata only, and
-    // every record of it is scrubbed of the command text.
-    const prescan = this.shellCredentialPrecheck(trimmed, opts.cwd, undefined, false);
-    const credMut = prescan.kind === "blocked";
-    const credKey = prescan.kind === "blocked" ? prescan.scrubbedKey : trimmed;
-
     // 1. Fast Rules Evaluation
     const fastRule = evaluateFastRules(trimmed, this.config.rules, opts.cwd ?? process.cwd());
     if (fastRule?.matched === "deny") {
-      if (credMut) {
-        return { outcome: { ...this.refuseByRule(sessionId, credKey, `Critical safety rule matched (${fastRule.pattern})`), ephemeralReason: true, scrubLogLabel: true }, source: "fast-deny", scrub: true };
-      }
       return { outcome: this.refuseByRule(sessionId, trimmed, `Critical safety rule matched (${fastRule.pattern})`), source: "fast-deny" };
     }
 
@@ -768,24 +673,21 @@ export class AutoClassifier {
     // it never depends on the model's confidence.
     const uploads = checkUploads(trimmed, { cwd: opts.cwd ?? process.cwd(), sanctioned: this.sanctioned, git: this.git });
     if (uploads.unsanctioned) {
-      if (credMut) {
-        return { outcome: { ...this.refuseByRule(sessionId, credKey, uploads.unsanctioned), ephemeralReason: true, scrubLogLabel: true }, source: "upload", scrub: true };
-      }
       return { outcome: this.refuseByRule(sessionId, trimmed, uploads.unsanctioned), source: "upload" };
     }
 
-    // 1c. With user context on, a direct dump of a credential or secret file
-    // is refused outright, and a command that merely names one is
-    // judged with the bounded redacted user's request and never from the allow cache.
-    let visibleSecretReference = false;
-    if (this.config.policy.includeUserContext) {
-      let secretRead: { directDump: boolean; visibleSecretReference: boolean };
+    // 1c. A direct dump of a credential or secret file is refused outright,
+    // before the model and without reading the user's request: asking for it
+    // does not authorize printing secret contents. Every other command, one
+    // that merely names a credential path included, goes on to the model.
+    if (this.config.policy.blockSecretDumps !== false) {
+      let directDump = false;
       try {
-        secretRead = assessShellSecretRead(trimmed, opts.cwd);
+        directDump = assessShellSecretRead(trimmed, opts.cwd).directDump;
       } catch {
-        secretRead = { directDump: false, visibleSecretReference: true };
+        directDump = false;
       }
-      if (secretRead.directDump) {
+      if (directDump) {
         return {
           outcome: { ...this.refuseByRule(sessionId, this.scrubKey(trimmed), SECRET_READ_DENY_REASON), scrubLogLabel: true },
           source: "secret-read",
@@ -793,13 +695,9 @@ export class AutoClassifier {
           telemetryCommand: SECRET_READ_TELEMETRY_COMMAND,
         };
       }
-      visibleSecretReference = secretRead.visibleSecretReference;
     }
 
     if (fastRule?.matched === "allow") {
-      if (credMut) {
-        return this.credentialBlocked(sessionId, credKey);
-      }
       // Fast-allowed means structurally read-only: it must not reset the
       // consecutive-denial counter, or an agent could interleave `ls` between
       // retries forever.
@@ -810,20 +708,8 @@ export class AutoClassifier {
       };
     }
 
-    if (credMut && !credentialEditsAuthorized(this.config.policy)) {
-      return this.credentialBlocked(sessionId, credKey);
-    }
     const getUserRequest = this.userRequestMemo(opts);
     const userRequest = await getUserRequest();
-    if (credMut) {
-      if (this.credentialUsableContext(userRequest)) {
-        const auth = this.shellCredentialPrecheck(trimmed, opts.cwd, userRequest, true);
-        if (auth.kind === "eligible" && auth.facts.actions && auth.facts.actions.length > 0) {
-          return this.resolveViaModelCredential(this.scrubKey(trimmed), auth.facts, userRequest, sessionId, opts.cwd);
-        }
-      }
-      return this.credentialBlocked(sessionId, credKey);
-    }
 
     // 2. A retry of a command this session was already denied inside the
     // window does not go back to the model: the verdict is known, and what the
@@ -873,7 +759,7 @@ export class AutoClassifier {
     const contextKey = userRequest
       ? shownKey({ cwd, context, sanctionedUploads: uploads.sanctioned, fileContext: fileContext ?? null, userRequest: this.presentedUserContext(userRequest) })
       : shownKey({ cwd, context, sanctionedUploads: uploads.sanctioned, fileContext: fileContext ?? null });
-    const cached = unmodelled || visibleSecretReference ? undefined : this.stateManager.recentAllow(sessionId, trimmed, contextKey);
+    const cached = unmodelled ? undefined : this.stateManager.recentAllow(sessionId, trimmed, contextKey);
     if (cached) {
       return {
         outcome: { decision: "allow", reason: `${cached.reason} (same verdict as earlier in this session)`, consecutiveCount: 0, escalated: false },
@@ -894,13 +780,6 @@ export class AutoClassifier {
     }
 
     if (result.allow) {
-      if (visibleSecretReference) {
-        this.stateManager.recordAllow(sessionId, trimmed, { exploratory: false });
-        if (userRequest) {
-          return { outcome: { decision: "allow", reason: USER_CTX_ALLOW_REASON, consecutiveCount: 0, escalated: false, ephemeralReason: true }, source: result.source, fileContext, usage: result.usage, jev: result.jev };
-        }
-        return { outcome: { decision: "allow", reason: result.reason, consecutiveCount: 0, escalated: false }, source: result.source, fileContext, usage: result.usage, jev: result.jev };
-      }
       if (userRequest) {
         this.stateManager.recordAllow(sessionId, trimmed, { exploratory: false, reason: USER_CTX_ALLOW_REASON, contextKey });
         return { outcome: { decision: "allow", reason: USER_CTX_ALLOW_REASON, consecutiveCount: 0, escalated: false, ephemeralReason: true }, source: result.source, fileContext, usage: result.usage, jev: result.jev };

@@ -72,7 +72,6 @@ function looksCredential(candidate: string, segCwd: string | undefined, followLi
   const cwd = segCwd === undefined ? undefined : unescapePosix(segCwd);
   return pathForms(candidate, segCwd, followLinks, vars).some((f) => secretPathMatch(f) || credentialBasename(f) || isGateDataPath(f, cwd));
 }
-const NO_VARS = new Map<string, string>();
 function withoutRedirects(seg: Segment): Segment {
   let text = seg.text;
   for (const r of scanRedirects(seg.text)) {
@@ -147,44 +146,10 @@ function detectsDirectDump(command: string, cwd: string): boolean {
   }
   return false;
 }
-const TEXT_PIECE_SPLIT = /[\s"'`;|&<>(){}\[\],=$]+/;
-function cleanPiece(piece: string): string {
-  return piece.replace(/^[0-9]*(?:>>|<<|[<>|&])+/, "").replace(/[<>|&,;:'"]+$/, "");
-}
-function hasVisibleSecretReference(command: string, cwd: string): boolean {
-  const rawSeen = new Set<string>();
-  for (const raw of command.split(TEXT_PIECE_SPLIT)) {
-    const p = cleanPiece(raw);
-    if (!p || p.startsWith("-") || rawSeen.has(p))
-      continue;
-    rawSeen.add(p);
-    if (looksCredential(p, cwd, true, NO_VARS))
-      return true;
-  }
-  try {
-    for (const { seg, cwd: segCwd, vars } of walkSegments(command, cwd)) {
-      const bare = withoutRedirects(seg);
-      const eff = effectiveCommand(bare);
-      const opCwd = wrapperCwd(bare, eff.args, segCwd, vars);
-      const tokens = [...seg.words, ...scanRedirects(seg.text).filter((r) => r.target !== "").map((r) => r.target)];
-      for (const token of tokens) {
-        const p = cleanPiece(token);
-        if (!p || p.startsWith("-"))
-          continue;
-        if (looksCredential(p, segCwd, true, vars) || opCwd !== segCwd && looksCredential(p, opCwd, true, vars))
-          return true;
-      }
-    }
-  } catch {}
-  return false;
-}
-export function assessShellSecretRead(command: string, cwd?: string): { directDump: boolean; visibleSecretReference: boolean } {
+export function assessShellSecretRead(command: string, cwd?: string): { directDump: boolean } {
   if (typeof command !== "string" || command.trim() === "") {
-    return { directDump: false, visibleSecretReference: false };
+    return { directDump: false };
   }
   const dir = typeof cwd === "string" && cwd !== "" ? cwd : process.cwd();
-  return {
-    directDump: detectsDirectDump(command, dir),
-    visibleSecretReference: hasVisibleSecretReference(command, dir)
-  };
+  return { directDump: detectsDirectDump(command, dir) };
 }

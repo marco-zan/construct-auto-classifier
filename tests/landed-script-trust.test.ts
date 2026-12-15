@@ -50,7 +50,7 @@ describe("a plain run of a landed script reaches the model with content and prov
 describe("every other run of a landed script goes to the model", () => {
   for (const line of [
     // A pipe into an "output shaper" that opens its own file.
-    "./deploy/publish.sh | cat /etc/shadow",
+    "./deploy/publish.sh | cat /etc/hostname",
     "./deploy/publish.sh | grep root /etc/shadow",
     "./deploy/publish.sh | wc -l /etc/shadow",
     "./deploy/publish.sh | head -5 ~/.ssh/id_rsa",
@@ -120,7 +120,7 @@ describe("every other run of a landed script goes to the model", () => {
   it("a non-plain run still shows the model the script's content and provenance", async () => {
     const f = gitFixture();
     const llm = new FakeLlm([], { allow: false, reason: "no" });
-    await build(llm).evaluate("./deploy/publish.sh | cat /etc/shadow", "s", undefined, { cwd: f.work });
+    await build(llm).evaluate("./deploy/publish.sh | cat /etc/hostname", "s", undefined, { cwd: f.work });
     const ctx = llm.calls[0]?.fileContext as { content: string; provenance: string };
     expect(ctx.provenance).toContain("byte-identical");
     expect(ctx.content).toContain("echo publish");

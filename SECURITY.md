@@ -18,13 +18,16 @@ On the OpenCode V2 adapter the declared coverage is the host's shell, file, sear
 
 ## User-request context and credential paths (`policy.includeUserContext`)
 
+The path is: fast rules, then upload/exfil check and self-protection, then the **direct-dump deny**, then the model with the user's request as context.
+
 | Case | Handling |
 | --- | --- |
-| Direct dump of a credential/secret file (`cat`, `head`, `base64`, `sudo cat`, …) | Hard-denied before the model; the user's request is never resolved or sent; command text is withheld from logs and telemetry. |
-| Credential-file mutation | Judged on gate-verified metadata only (never contents); blocked unless `allowExplicitCredentialEdits` authorizes it. |
-| Non-mutating reference to a credential path | Model sees the bounded, redacted user request; file contents stay withheld; static allow/deny reasons; never answered from or recorded for the allow cache. |
+| Direct dump of a credential/secret file (`cat`, `head`, `base64`, `sudo cat`, …) | Hard-denied before the model; the user's request is never resolved or sent; command text is withheld from logs and telemetry. Always on; `policy.blockSecretDumps: false` disables it. |
+| Everything else, credential-touching commands included | Judged by the model with the bounded, redacted user request; file contents of credential files stay withheld; static allow/deny reasons; ordinary allow cache. |
 
-**Egress and redaction tradeoff.** The user's request leaves the machine to the model provider. It is redacted in two stages (when extracted, and again when the prompt is built); regex DLP is best-effort, so some residual leakage of unusual secret formats is possible. Mitigations against the user text being an injection surface: it is presented under an untrusted-data header, it carries no credential-authorizing instructions when the call is not a credential mutation, unsanctioned uploads are blocked before the model, and the allow cache is bypassed for credential references so a verdict is never replayed.
+This is stricter than the Claude Code baseline by design; all other credential handling (metadata-only credential edits, per-reference cache bypass, credential-write hard denies) was intentionally removed per user decision.
+
+**Egress and redaction tradeoff.** The user's request leaves the machine to the model provider. It is redacted in two stages (when extracted, and again when the prompt is built); regex DLP is best-effort, so some residual leakage of unusual secret formats is possible. The user text is presented under an untrusted-data header, unsanctioned uploads are blocked before the model, and the model's free-text reason is replaced by a static string so quoted user text cannot reach telemetry.
 
 ## What to include
 
