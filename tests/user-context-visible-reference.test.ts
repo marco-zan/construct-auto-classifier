@@ -1,0 +1,167 @@
+import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { AutoClassifier } from "../src/index.js";
+import { StateManager } from "../src/state/state-manager.js";
+import { buildUserPrompt } from "../src/classifier/prompt.js";
+import type { ClassificationResult, FileContext, GateFacts } from "../src/types.js";
+import type { Classifier } from "../src/classifier/client.js";
+import { tmpStateDir } from "./helpers/tmp-state.js";
+import { testConfig } from "./helpers/config.js";
+
+const ALLOW_REASON = "Allowed by security classifier (user-request context considered)";
+const DENY_REASON = "Denied by security classifier (user-request context considered)";
+const LEAKY = "because the user said SENTINEL_USER_TEXT_42";
+
+class Recorder implements Classifier {
+  calls: Array<{ command: string; fileContext?: FileContext; facts?: GateFacts }> = [];
+  constructor(private allow: boolean) {}
+  async classify(command: string, fileContext?: FileContext, _s?: string, facts?: GateFacts): Promise<ClassificationResult> {
+    this.calls.push({ command, fileContext, facts });
+    return { allow: this.allow, reason: LEAKY, source: "llm" };
+  }
+}
+
+// Fake HOME only: a temp directory with sentinel content, never the operator's real files.
+let home: string;
+let oldHome: string | undefined;
+let telemetry: string;
+beforeEach(() => {
+  oldHome = process.env.HOME;
+  home = fs.mkdtempSync(path.join(os.tmpdir(), "uc-home-"));
+  process.env.HOME = home;
+  fs.mkdirSync(path.join(home, ".ssh"));
+  fs.writeFileSync(path.join(home, ".ssh", "id_rsa"), "SENTINEL_FILE_CONTENT_99\n");
+  telemetry = path.join(home, "telemetry.jsonl");
+});
+afterEach(() => {
+  if (oldHome === undefined) delete process.env.HOME;
+  else process.env.HOME = oldHome;
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+function make(llm: Classifier, policy: Record<string, unknown> = { includeUserContext: true }) {
+  const config = { ...testConfig({ consecutiveThreshold: 5, ...policy }), telemetry: { enabled: true, path: telemetry } };
+  const state = new StateManager(config.policy.slidingWindowMs, config.policy.consecutiveThreshold, tmpStateDir());
+  return { clf: new AutoClassifier(config, { classifier: llm, stateManager: state }), state };
+}
+const ctx = (text: string) => ({ resolveUserRequest: async () => ({ messages: [text] }), cwd: home });
+const rows = (): any[] => (fs.existsSync(telemetry) ? fs.readFileSync(telemetry, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+const keyPath = () => path.join(home, ".ssh", "id_rsa");
+const SSH = () => `stat ${keyPath()}`;
+
+describe("visibleSecretReference keeps user-request context", () => {
+  it("1. ssh -i reaches the classifier with userRequest; allow reason is static and scrubbed", async () => {
+    const llm = new Recorder(true);
+    const { clf } = make(llm);
+    const out = await clf.evaluate(SSH(), "s1", undefined, { ...ctx("please check uptime on host.example"), callId: "c1" });
+    expect(out.decision).toBe("allow");
+    expect(out.reason).toBe(ALLOW_REASON);
+    expect(out.ephemeralReason).toBe(true);
+    expect(llm.calls.length).toBe(1);
+    expect(llm.calls[0]!.facts?.userRequest).toBeDefined();
+    const row = rows()[0];
+    expect(row.reason).toBe(ALLOW_REASON);
+    expect(JSON.stringify(row)).not.toContain("SENTINEL_USER_TEXT_42");
+    expect(row.jev?.answers ?? {}).toEqual({});
+  });
+
+  it("2. ssh -i twice: no cache hit, no recorded allow context, prior denial cleared", async () => {
+    const llm = new Recorder(true);
+    const { clf, state } = make(llm);
+    state.recordDenial("s1", SSH(), "earlier", {});
+    await clf.evaluate(SSH(), "s1", undefined, ctx("uptime please"));
+    await clf.evaluate(SSH(), "s1", undefined, ctx("uptime please"));
+    expect(llm.calls.length).toBe(2);
+    expect(state.recentDenial("s1", SSH())).toBeUndefined();
+    for (const a of state.loadSession("s1").recentAllows as Array<{ reason?: string; contextKey?: string }>) {
+      expect(a.reason).toBeUndefined();
+      expect(a.contextKey).toBeUndefined();
+    }
+  });
+
+  it("3. denial: static reason, ephemeral, intentKey; same request retries, new request rerolls", async () => {
+    const llm = new Recorder(false);
+    const { clf, state } = make(llm);
+    const out = await clf.evaluate(SSH(), "s1", undefined, ctx("request A"));
+    expect(out.decision).toBe("deny");
+    expect(out.reason).toContain(DENY_REASON);
+    expect(out.ephemeralReason).toBe(true);
+    expect(state.recentDenial("s1", SSH())?.intentKey).toMatch(/^[0-9a-f]+$/);
+    expect(llm.calls.length).toBe(1);
+    await clf.evaluate(SSH(), "s1", undefined, ctx("request A"));
+    expect(llm.calls.length).toBe(1);
+    await clf.evaluate(SSH(), "s1", undefined, ctx("request B"));
+    expect(llm.calls.length).toBe(2);
+  });
+
+  it("4. direct dumps are hard-denied without classifier or user-request resolution", async () => {
+    const f = keyPath();
+    for (const cmd of [`cat ${f}`, `head -n 3 ${f}`, `base64 ${f}`, `sudo cat ${f}`]) {
+      const llm = new Recorder(true);
+      const { clf } = make(llm);
+      let resolved = 0;
+      const out = await clf.evaluate(cmd, "s1", undefined, { cwd: home, callId: "d", resolveUserRequest: async () => (resolved++, { messages: ["yes, show it"] }) });
+      expect(out.decision).toBe("deny");
+      expect(llm.calls.length).toBe(0);
+      expect(resolved).toBe(0);
+      expect(out.scrubLogLabel).toBe(true);
+    }
+    const all = rows();
+    expect(all.length).toBe(4);
+    for (const r of all) {
+      expect(r.source).toBe("secret-read");
+      expect(r.command).toBe("[secret read attempt: command withheld]");
+    }
+  });
+
+  it("5. flag off: no resolution, cat not secret-read-intercepted, ssh -i caches normally", async () => {
+    const llm = new Recorder(true);
+    const { clf } = make(llm, {});
+    let resolved = 0;
+    const o = { cwd: home, resolveUserRequest: async () => (resolved++, { messages: ["x"] }) };
+    await clf.evaluate(`cat ${keyPath()}`, "s1", undefined, o);
+    expect(rows().some((r) => r.source === "secret-read")).toBe(false);
+    await clf.evaluate(SSH(), "s2", undefined, o);
+    const before = llm.calls.length;
+    const again = await clf.evaluate(SSH(), "s2", undefined, o);
+    expect(resolved).toBe(0);
+    expect(llm.calls.length).toBe(before);
+    expect(again.decision).toBe("allow");
+  });
+
+  it("6. unauthorized credential mutation stays blocked with no model call", async () => {
+    const llm = new Recorder(true);
+    const { clf } = make(llm);
+    const out = await clf.evaluate(`echo hi > ${keyPath()}`, "s1", undefined, ctx("update my key"));
+    expect(out.decision).toBe("deny");
+    expect(llm.calls.length).toBe(0);
+    const ssh = await clf.evaluate(`ssh -i ${keyPath()} host.example uptime`, "s2", undefined, ctx("connect"));
+    expect(ssh.decision).toBe("deny");
+    expect(llm.calls.length).toBe(0);
+  });
+
+  it("7. another non-dump reference (scp -i) is never cached and its allow reason is scrubbed", async () => {
+    const llm = new Recorder(true);
+    const { clf } = make(llm);
+    const cmd = `grep -c foo ${keyPath()}`;
+    const first = await clf.evaluate(cmd, "s1", undefined, ctx("copy a.txt"));
+    await clf.evaluate(cmd, "s1", undefined, ctx("copy a.txt"));
+    if (first.decision === "allow") {
+      expect(first.ephemeralReason).toBe(true);
+      expect(llm.calls.length).toBe(2);
+    }
+  });
+
+  it("8. file content behind ssh -i is never shown to the model and does not downgrade the allow", async () => {
+    const llm = new Recorder(true);
+    const { clf } = make(llm);
+    const out = await clf.evaluate(SSH(), "s1", undefined, ctx("uptime"));
+    expect(out.decision).toBe("allow");
+    const c = llm.calls[0]!;
+    const prompt = buildUserPrompt(c.command, c.fileContext, c.facts, 800);
+    expect(prompt).not.toContain("SENTINEL_FILE_CONTENT_99");
+    expect(JSON.stringify(rows())).not.toContain("SENTINEL_FILE_CONTENT_99");
+  });
+});

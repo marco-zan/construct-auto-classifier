@@ -385,6 +385,15 @@ Example configuration:
 }
 ```
 
+#### `policy.includeUserContext`
+
+When `true` (OpenCode V2 adapter), a bounded, redacted copy of the user's own request (`policy.maxUserContextChars`) is sent to the model with each call. Credential handling stays layered:
+
+- A **direct dump** of a credential or secret file (`cat`, `head`, `base64`, `sudo cat`, … on such a path) is hard-denied before the model, and the user's request is not read. The user asking for it does not authorize it.
+- A command that only **references** a credential path without mutating it (for example `stat`, `ls -l` or `grep -c` on a key file) keeps the same bounded, redacted user-request context, and the file's contents are still withheld from the model. Its allow and deny reasons are static strings, so nothing the user wrote reaches the log or telemetry.
+- The allow cache is still bypassed for such commands: every attempt is judged afresh.
+- A credential **mutation** is judged on metadata only (and is blocked unless `policy.allowExplicitCredentialEdits` is also on).
+
 ### Machine-local overlay
 
 If you share one `config.jsonc` (model chain, rules, policy) across several

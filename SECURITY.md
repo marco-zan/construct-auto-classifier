@@ -16,6 +16,16 @@ A harmful call the model was asked about and allowed is a model-quality problem 
 
 On the OpenCode V2 adapter the declared coverage is the host's shell, file, search and patch tools: MCP and custom tool calls are not gated. Code Mode is an explicit, user-accepted coverage gap: `execute` and everything nested inside it run WITHOUT classifier review, governed only by native OpenCode allow/ask/deny (which the gate never loosens — verified live on 2.2.6, nested permission requests carry no identity of their own, inheriting the parent `execute`'s exact session/message/call triple; the gate uses that solely to pass unreviewed gated actions through untouched, and fails closed otherwise). The adapter does not itself log or telemeter the `execute` source. Those are declared limits ([OpenCode V2](README.md#2-opencode)), not bypasses; a way to get a gated tool to run an ungated harmful call, or a gated harmful call to run past the block, is.
 
+## User-request context and credential paths (`policy.includeUserContext`)
+
+| Case | Handling |
+| --- | --- |
+| Direct dump of a credential/secret file (`cat`, `head`, `base64`, `sudo cat`, …) | Hard-denied before the model; the user's request is never resolved or sent; command text is withheld from logs and telemetry. |
+| Credential-file mutation | Judged on gate-verified metadata only (never contents); blocked unless `allowExplicitCredentialEdits` authorizes it. |
+| Non-mutating reference to a credential path | Model sees the bounded, redacted user request; file contents stay withheld; static allow/deny reasons; never answered from or recorded for the allow cache. |
+
+**Egress and redaction tradeoff.** The user's request leaves the machine to the model provider. It is redacted in two stages (when extracted, and again when the prompt is built); regex DLP is best-effort, so some residual leakage of unusual secret formats is possible. Mitigations against the user text being an injection surface: it is presented under an untrusted-data header, it carries no credential-authorizing instructions when the call is not a credential mutation, unsanctioned uploads are blocked before the model, and the allow cache is bypassed for credential references so a verdict is never replayed.
+
 ## What to include
 
 - The gate's version (`node bin/auto-classifier.js version`) or commit, the harness (agy, OpenCode, or the `check` command) and the platform.

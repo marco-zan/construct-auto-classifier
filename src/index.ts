@@ -814,7 +814,7 @@ export class AutoClassifier {
       return this.credentialBlocked(sessionId, credKey);
     }
     const getUserRequest = this.userRequestMemo(opts);
-    const userRequest = visibleSecretReference && !credMut ? undefined : await getUserRequest();
+    const userRequest = await getUserRequest();
     if (credMut) {
       if (this.credentialUsableContext(userRequest)) {
         const auth = this.shellCredentialPrecheck(trimmed, opts.cwd, userRequest, true);
@@ -896,6 +896,9 @@ export class AutoClassifier {
     if (result.allow) {
       if (visibleSecretReference) {
         this.stateManager.recordAllow(sessionId, trimmed, { exploratory: false });
+        if (userRequest) {
+          return { outcome: { decision: "allow", reason: USER_CTX_ALLOW_REASON, consecutiveCount: 0, escalated: false, ephemeralReason: true }, source: result.source, fileContext, usage: result.usage, jev: result.jev };
+        }
         return { outcome: { decision: "allow", reason: result.reason, consecutiveCount: 0, escalated: false }, source: result.source, fileContext, usage: result.usage, jev: result.jev };
       }
       if (userRequest) {
