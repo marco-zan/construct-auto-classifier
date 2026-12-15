@@ -461,6 +461,7 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
   const includeUserContext = readStrictFlag("includeUserContext", fileConfig.policy?.includeUserContext, process.env.AUTO_CLASSIFIER_INCLUDE_USER_CONTEXT);
   // allowExplicitCredentialEdits is accepted and ignored (back-compat). blockSecretDumps is on unless explicitly false.
   const blockSecretDumps = fileConfig.policy?.blockSecretDumps !== false;
+  const autoClassifyFolders = fileConfig.policy?.autoClassifyFolders !== false;
   const maxUserContextChars = readUserContextChars(fileConfig.policy?.maxUserContextChars, process.env.AUTO_CLASSIFIER_MAX_USER_CONTEXT_CHARS);
 
   const fastDeny = fileConfig.rules?.fastDeny || [
@@ -590,6 +591,7 @@ export function loadConfig(explicitPath?: string, opts: { overlay?: boolean } = 
       protectedBranches,
       ...(includeUserContext ? { includeUserContext: true } : {}),
       ...(blockSecretDumps ? {} : { blockSecretDumps: false }),
+      ...(autoClassifyFolders ? {} : { autoClassifyFolders: false }),
       ...(maxUserContextChars !== undefined ? { maxUserContextChars } : {}),
     },
     rules: {

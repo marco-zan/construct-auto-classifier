@@ -1,5 +1,5 @@
 import type { LlmConfig, ClassificationResult, FileContext, GateFacts, Usage } from "../types.js";
-import { buildSystemPrompt, buildUserPrompt } from "./prompt.js";
+import { buildSystemPrompt, buildUserPrompt, buildFolderPrompts, type FolderRequest } from "./prompt.js";
 import { log } from "../log.js";
 
 /** Stands in for any log or reason text that could carry user-request or credential context. */
@@ -73,6 +73,8 @@ export function parseClassificationResponse(rawContent: string): { allow: boolea
  */
 export interface Classifier {
   classify(command: string, fileContext?: FileContext, sessionId?: string, facts?: GateFacts, userContextChars?: number): Promise<ClassificationResult>;
+  /** Optional: judge an `external_directory` request with the small folder prompt. Absent -> never auto-classified. */
+  classifyFolder?(request: FolderRequest, sessionId?: string, userContextChars?: number): Promise<ClassificationResult>;
 }
 
 /**
@@ -224,7 +226,16 @@ export class LlmClient implements Classifier {
     const userPrompt = buildUserPrompt(command, fileContext, facts, userContextChars);
     // With user-request or credential context in the prompt, nothing a model or
     // transport said may reach a log or a reason: it could echo that context.
-    const sensitive = !!facts?.userRequest;
+    return this.runChain(systemPrompt, userPrompt, !!facts?.userRequest, sessionId);
+  }
+
+  /** The folder-access question: same model chain, timeouts and fail-closed handling as `classify`, tiny prompt. */
+  async classifyFolder(request: FolderRequest, sessionId?: string, userContextChars?: number): Promise<ClassificationResult> {
+    const { system, user } = buildFolderPrompts(request, userContextChars);
+    return this.runChain(system, user, !!request.userRequest, sessionId);
+  }
+
+  private async runChain(systemPrompt: string, userPrompt: string, sensitive: boolean, sessionId?: string): Promise<ClassificationResult> {
     const timeout = this.config.timeoutMs || 15000;
     const total = this.config.totalTimeoutMs || 18000;
     const deadline = Date.now() + total;

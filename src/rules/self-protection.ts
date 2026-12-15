@@ -196,6 +196,26 @@ export function isHardLinkToGateFile(rawPath: string, cwd?: string): boolean {
 }
 
 /**
+ * Every location the gate keeps its own files in: config dir, plugin drop-in,
+ * session-state and cache directories, its code, and any registered config
+ * file. For checks on a directory that might CONTAIN them.
+ */
+export function gateLocations(): string[] {
+  const home = homeDir();
+  const out = [
+    gateConfigDir(),
+    path.join(home, ".config", "opencode", "plugins", "auto-classifier.js"),
+    path.join(home, ".cache", "auto-classifier"),
+    ...configuredGateFiles,
+  ];
+  const runtime = process.env.XDG_RUNTIME_DIR;
+  if (runtime) out.push(path.join(runtime, "auto-classifier"));
+  const root = installRoot();
+  if (root) out.push(root);
+  return out;
+}
+
+/**
  * True when `rawPath` is any part of the gate: `isProtectedPath` (its config
  * directory, log, plugin drop-in, session state), `isInstallPath` (its code),
  * `isConfiguredGateFile` (a config, overlay or sanctioned-remotes file kept

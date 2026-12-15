@@ -84,6 +84,13 @@ export interface PolicyConfig {
    * default branch. Default `["main", "master"]`.
    */
   protectedBranches?: string[];
+  /**
+   * OpenCode V2: classify `external_directory` permission requests with the
+   * model instead of always prompting (default true; only an explicit `false`
+   * restores always-prompt). Only an ALLOW is acted on; anything else falls
+   * through to the native prompt.
+   */
+  autoClassifyFolders?: boolean;
   /** Give the classifier the redacted user request that caused a call (default false). */
   includeUserContext?: boolean;
   /** Deprecated and ignored: credential edits are judged by the model like any other command. */

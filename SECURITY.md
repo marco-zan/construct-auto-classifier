@@ -29,6 +29,10 @@ This is stricter than the Claude Code baseline by design; all other credential h
 
 **Egress and redaction tradeoff.** The user's request leaves the machine to the model provider. It is redacted in two stages (when extracted, and again when the prompt is built); regex DLP is best-effort, so some residual leakage of unusual secret formats is possible. The user text is presented under an untrusted-data header, unsanctioned uploads are blocked before the model, and the model's free-text reason is replaced by a static string so quoted user text cannot reach telemetry.
 
+## External directories (`policy.autoClassifyFolders`, OpenCode V2)
+
+By default the model, not the user, answers OpenCode's `external_directory` prompt; this is a deliberate tradeoff: a wrong model allow opens a directory outside the workspace to the agent's file tools without a prompt. Mitigations: only an allow is acted on (deny, unparseable, unreachable, timeout or any error leaves the native prompt unchanged; a native deny is never touched); the classifier's own files, any directory containing them, and credential locations are never auto-granted and never sent to the model; only plain absolute directories are classified; allows are cached per session; telemetry and logs carry no user text. Secret files inside an allowed directory remain guarded by the `read`/search denies and the direct-dump deny. Set `policy.autoClassifyFolders: false` to always prompt, as before.
+
 ## What to include
 
 - The gate's version (`node bin/auto-classifier.js version`) or commit, the harness (agy, OpenCode, or the `check` command) and the platform.

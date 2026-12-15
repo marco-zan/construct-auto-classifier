@@ -396,6 +396,15 @@ The decision is four steps, in order:
 
 This is **stricter than the Claude Code baseline by design**. All other credential handling is intentionally removed per user decision: commands that touch credential paths (`ssh -i`, `stat`, `grep -f`, a write to a key file) are judged by the model like any other command, with the same cache. Existing credential files on disk that a shell command references stay withheld from the model; the payload of a proposed write, edit or patch is sent to the model with best-effort secret redaction. A write, edit or patch to a credential-looking path is never fast-allowed by workspace membership, and `read` or search of such a path is still denied. `policy.allowExplicitCredentialEdits` is accepted and ignored.
 
+#### `policy.autoClassifyFolders` (OpenCode V2)
+
+OpenCode asks the user whenever a tool reaches a directory outside the workspace (`external_directory`). With `policy.autoClassifyFolders` (default `true`; `false` restores always-prompt, byte-identical to before) the model answers that question instead, with a small prompt: the requested directory, the tool, the workspace, whether it is a git worktree and, with `includeUserContext`, the bounded redacted user request.
+
+- **Only an allow acts.** A model allow flips the host's pending `ask` to `allow`. A deny, an unparseable reply, an unreachable or slow model, an unsupported classifier (`llm.provider: "jev"`), or any error leaves the native prompt exactly as it was (fail to human, never fail open). A native deny is never touched; no other permission kind is touched.
+- **Deterministic floors, no model asked.** The classifier's own files (config, plugin, session state, code, configured config files), any directory that *contains* them (so `~` and `/` are never auto-granted), and credential locations (`~/.ssh`, `~/.aws`, `~/.config`, `/etc`, …) always go to the human. Only plain absolute directories (optionally `/*` or `/**`) are classified; globs, relative paths and more than 8 directories go to the human.
+- **Cached** per session like any model allow (same directory, workspace and user request: no second model call). Telemetry rows (`tool: "external_directory"`) never carry user text; with user context the reasons are the static strings.
+- **Tradeoff.** The model decides whether a directory is reasonable for the task, so a wrong allow opens that directory to the agent's file tools without a prompt. Secret files inside an allowed directory stay guarded: `read` and search of credential-looking paths and direct dumps of them are still denied by their own rules.
+
 ### Machine-local overlay
 
 If you share one `config.jsonc` (model chain, rules, policy) across several

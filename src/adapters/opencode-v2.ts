@@ -24,8 +24,14 @@
  * Enforcement, monotonic by construction:
  *  - deny    -> throw from `execute.before` and set `effect = "deny"`.
  *  - allow   -> leave the host's resolved effect untouched. NEVER writes
- *               "allow": a user's ask is never downgraded; an incoming deny is
- *               never raised (deny -> ask is refused).
+ *               "allow" for a gated tool call: a user's ask is never
+ *               downgraded; an incoming deny is never raised (deny -> ask is
+ *               refused). The ONE exception is `external_directory` (below).
+ *  - external_directory -> with `policy.autoClassifyFolders` (default on), a
+ *               host effect of "ask" may become "allow" iff the model allowed
+ *               the directory AND no deterministic floor (gate files, secret
+ *               locations) applies. Every other outcome leaves the native
+ *               prompt untouched; a native deny is never touched.
  *  - ask     -> headless: throw. Interactive: reentrant `permission.assert`
  *               with action `construct-auto-classifier:escalate:<nonce>`.
  *               SINGLE USE: the first matching `evaluate` atomically marks the
@@ -71,6 +77,7 @@ import { log } from "../log.js";
 import { writeTelemetry } from "../telemetry.js";
 import { buildEditExcerpt } from "../classifier/prompt.js";
 import { isGateDataPath, isGatePath } from "../rules/self-protection.js";
+import { externalDirectoryTargets } from "../rules/external-directory.js";
 import { parsePatchTargets } from "../rules/patch.js";
 import { extractCausalUserRequest, type CausalMessage } from "../context/user-request.js";
 import type { DecisionOutcome, UserRequestContext } from "../types.js";
@@ -181,6 +188,8 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
   const userContextTimeoutMs = Math.max(1, internals?.userContextTimeoutMs ?? DEFAULT_USER_CONTEXT_TIMEOUT_MS);
 
   const decisions = new BoundedMap<DecisionOutcome>();
+  /** Tool name per reviewed call triple, so an `external_directory` request can say which tool asked. Bounded; informational only. */
+  const callTools = new BoundedMap<string>();
   /**
    * LIVE `execute` registrations (Code Mode exemption), keyed by the exact
    * (sessionID, messageID, callID) triple, valued with an expiry timestamp.
@@ -425,58 +434,8 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
         return parts.join("\n--- next edit ---\n").slice(0, 20000);
       };
 
-      const before = async (p: any) => {
-        try {
-          const tool: string = typeof p?.tool === "string" ? p.tool : "";
-          if (!tool || !GATED.has(tool)) return;
-
-          if (CODE_MODE_TOOLS.has(tool)) {
-            // Code Mode exemption (user-accepted coverage gap): `execute` is
-            // never classified, never denied here, and native permissions are
-            // untouched. Register its exact triple so gated NESTED permissions
-            // (which inherit this triple, with no ID of their own) can be
-            // recognized as nested -- they pass through only while this entry
-            // is live. Missing IDs -> runs unregistered; any gated call on a
-            // triple-less parent then fails closed, as does anything after
-            // TTL lapse or eviction. NEVER log or copy p.input.code here.
-            const s = typeof p.sessionID === "string" ? p.sessionID : "";
-            const m = typeof p.messageID === "string" ? p.messageID : "";
-            const c = typeof p.id === "string" ? p.id : "";
-            if (s && m && c) liveExecutes.set(callKey(s, m, c), Date.now() + execTtlMs);
-            return;
-          }
-
-          const sessionID = typeof p.sessionID === "string" ? p.sessionID : "";
-          const messageID = typeof p.messageID === "string" ? p.messageID : "";
-          const callId = typeof p.id === "string" ? p.id : "";
-          if (!sessionID || !messageID || !callId) {
-            throw new GateDeny("construct-auto-classifier: this tool call carries no session/message/call identifier, so its decision could not be safely attributed or enforced. Blocked (fail closed). Report this to the user.");
-          }
-          const key = callKey(sessionID, messageID, callId);
-          const input = (p.input ?? {}) as Record<string, unknown>;
-          let sessionInfoP: Promise<any> | undefined;
-          const sessionInfo = () =>
-            (sessionInfoP ??= (async () => {
-              try {
-                return await ctx.session?.get?.({ sessionID });
-              } catch {
-                return undefined;
-              }
-            })());
-          let workspaceP: Promise<string> | undefined;
-          const workspace = () =>
-            (workspaceP ??= (async () => {
-              const s = await sessionInfo();
-              const d = s?.location?.directory ?? s?.data?.location?.directory;
-              if (typeof d !== "string" || !d) {
-                throw new GateDeny("construct-auto-classifier: the session's working directory cannot be determined, so this call cannot be safely judged. Blocked (fail closed). Report this to the user.");
-              }
-              return d;
-            })());
-          // The user's request behind this call, resolved lazily and only if
-          // the classifier asks for it (policy.includeUserContext). Any doubt
-          // about the session, its transcript or this message's place in it
-          // yields no context at all.
+      /** Lazily resolves the user's request behind a call (policy.includeUserContext); any doubt yields no context. */
+      const makeUserRequestResolver = (sessionID: string, messageID: string, sessionInfo: () => Promise<any>): (() => Promise<UserRequestContext | undefined>) => {
           let userRequestP: Promise<UserRequestContext | undefined> | undefined;
           const resolveUserRequest = (): Promise<UserRequestContext | undefined> =>
             (userRequestP ??= withTimeout(
@@ -533,6 +492,63 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
               })(),
               userContextTimeoutMs,
             ));
+        return resolveUserRequest;
+      };
+
+      const before = async (p: any) => {
+        try {
+          const tool: string = typeof p?.tool === "string" ? p.tool : "";
+          if (!tool || !GATED.has(tool)) return;
+
+          if (CODE_MODE_TOOLS.has(tool)) {
+            // Code Mode exemption (user-accepted coverage gap): `execute` is
+            // never classified, never denied here, and native permissions are
+            // untouched. Register its exact triple so gated NESTED permissions
+            // (which inherit this triple, with no ID of their own) can be
+            // recognized as nested -- they pass through only while this entry
+            // is live. Missing IDs -> runs unregistered; any gated call on a
+            // triple-less parent then fails closed, as does anything after
+            // TTL lapse or eviction. NEVER log or copy p.input.code here.
+            const s = typeof p.sessionID === "string" ? p.sessionID : "";
+            const m = typeof p.messageID === "string" ? p.messageID : "";
+            const c = typeof p.id === "string" ? p.id : "";
+            if (s && m && c) liveExecutes.set(callKey(s, m, c), Date.now() + execTtlMs);
+            return;
+          }
+
+          const sessionID = typeof p.sessionID === "string" ? p.sessionID : "";
+          const messageID = typeof p.messageID === "string" ? p.messageID : "";
+          const callId = typeof p.id === "string" ? p.id : "";
+          if (!sessionID || !messageID || !callId) {
+            throw new GateDeny("construct-auto-classifier: this tool call carries no session/message/call identifier, so its decision could not be safely attributed or enforced. Blocked (fail closed). Report this to the user.");
+          }
+          const key = callKey(sessionID, messageID, callId);
+          callTools.set(key, tool);
+          const input = (p.input ?? {}) as Record<string, unknown>;
+          let sessionInfoP: Promise<any> | undefined;
+          const sessionInfo = () =>
+            (sessionInfoP ??= (async () => {
+              try {
+                return await ctx.session?.get?.({ sessionID });
+              } catch {
+                return undefined;
+              }
+            })());
+          let workspaceP: Promise<string> | undefined;
+          const workspace = () =>
+            (workspaceP ??= (async () => {
+              const s = await sessionInfo();
+              const d = s?.location?.directory ?? s?.data?.location?.directory;
+              if (typeof d !== "string" || !d) {
+                throw new GateDeny("construct-auto-classifier: the session's working directory cannot be determined, so this call cannot be safely judged. Blocked (fail closed). Report this to the user.");
+              }
+              return d;
+            })());
+          // The user's request behind this call, resolved lazily and only if
+          // the classifier asks for it (policy.includeUserContext). Any doubt
+          // about the session, its transcript or this message's place in it
+          // yields no context at all.
+          const resolveUserRequest = makeUserRequestResolver(sessionID, messageID, sessionInfo);
 
           // Self-protection on EVERY named target of EVERY attempt, unified diffs included.
           for (const target of v2FileTargets(tool, input)) {
@@ -616,6 +632,46 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
         }
       };
 
+      /**
+       * `external_directory` (host-owned): when policy.autoClassifyFolders is
+       * on and the host's resolved effect is "ask", let the model grant a
+       * plain directory. The ONLY place this adapter ever writes "allow", and
+       * only on a model allow that cleared the deterministic floors
+       * (`evaluateExternalDirectory`). Every other path -- flag off, deny,
+       * deny effect, allow effect, unparseable, unreachable, any error --
+       * leaves the host's effect and message untouched (native prompt).
+       */
+      const autoClassifyExternalDirectory = async (p: any, source: any): Promise<void> => {
+        try {
+          if (p.effect !== "ask") return; // never touch a native deny, never re-decide an allow
+          const classifier = getClassifier();
+          if (classifier.getConfig().policy.autoClassifyFolders === false) return;
+          if (typeof classifier.evaluateExternalDirectory !== "function") return;
+          const dirs = externalDirectoryTargets(p.resources);
+          if (!dirs) return;
+          const sessionID: string = p.sessionID;
+          if (typeof sessionID !== "string" || !sessionID) return;
+          let info: any;
+          try {
+            info = await ctx.session?.get?.({ sessionID });
+          } catch {
+            return;
+          }
+          const cwd = info?.location?.directory ?? info?.data?.location?.directory;
+          if (typeof cwd !== "string" || !cwd) return;
+          const key = source ? callKey(sessionID, source.messageID, source.id) : "";
+          const tool = (key && callTools.get(key)) || (key && execLive(key) ? "execute" : "unknown");
+          const resolve = source ? makeUserRequestResolver(sessionID, source.messageID, async () => info) : undefined;
+          const outcome = await classifier.evaluateExternalDirectory(dirs, tool, sessionID, { cwd, callId: source?.id, ...(resolve ? { resolveUserRequest: resolve } : {}) });
+          if (outcome.decision !== "allow") return;
+          if (p.effect !== "ask") return; // re-read after the await: never overwrite a concurrent change
+          p.effect = "allow";
+          log(`allow external_directory ${source?.id ?? ""} ${outcome.ephemeralReason ? "[reason withheld: user-context]" : dirs.join(" ").slice(0, 160)}`);
+        } catch (e) {
+          log(`v2 adapter external_directory error (left to native prompt): ${String((e as Error)?.message ?? e).slice(0, 160)}`);
+        }
+      };
+
       const evaluate = async (p: any) => {
         try {
           const action: string = typeof p?.action === "string" ? p.action : "";
@@ -635,6 +691,10 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
             } else {
               p.effect = "deny";
             }
+            return;
+          }
+          if (action === "external_directory") {
+            await autoClassifyExternalDirectory(p, correlated ? source : undefined);
             return;
           }
           if (!GATED_ACTIONS.has(action)) return; // owner decides; no claims beyond our surface.
@@ -800,6 +860,7 @@ export function createOpenCodeV2Plugin(customClassifier?: AutoClassifier, intern
         pendingEscalations.clear();
         latePrompts.clear();
         decisions.clear();
+        callTools.clear();
         liveExecutes.clear();
         await disposeAll();
         // Do NOT await the event loop: a non-cooperative host may never close

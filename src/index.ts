@@ -2,6 +2,7 @@ import { loadConfig } from "./config.js";
 import { evaluateFastRules, DEFAULT_SCRATCH_WRITE_ROOTS } from "./rules/fast-rules.js";
 import { unmodelledConstructs } from "./rules/command-shape.js";
 import { isGateDataPath, isGatePath, isSecretSearchScope, isSecretTarget, searchScopeCovers } from "./rules/self-protection.js";
+import { externalDirectoryRefusal } from "./rules/external-directory.js";
 import { sensitiveWorkspaceWrite } from "./rules/file-write.js";
 import { isSensitiveWriteTarget } from "./rules/sensitive-write.js";
 import { isSymlinkTarget, isWithinRoot, rootForms, targetLocations, targetSpellings } from "./rules/workspace.js";
@@ -506,6 +507,81 @@ export class AutoClassifier {
       return { outcome: { decision: "allow", reason: result.reason, consecutiveCount: 0, escalated: false }, source: result.source, usage: result.usage, jev: result.jev };
     }
     return { outcome: this.modelDenial(sessionId, key, result, userRequest ? { reasonOverride: USER_CTX_DENY_REASON, ephemeral: true, intentKey: userRequestIntentKey(userRequest) } : {}), source: result.source, usage: result.usage, jev: result.jev };
+  }
+
+  /**
+   * Judge an OpenCode `external_directory` permission request (a tool reaching
+   * a directory outside the workspace). Returns `allow` ONLY when the model
+   * allowed it; EVERYTHING else (a deterministic floor, no model support, a
+   * deny, an unparseable reply, an unreachable model) is `ask`, which the
+   * adapter treats as "leave the native prompt unchanged". Never a deny, and
+   * never recorded as a denial: the human still decides.
+   *
+   * Floors that never reach the model: the classifier's own files (or a
+   * directory containing them) and credential/secret locations.
+   */
+  async evaluateExternalDirectory(directories: string[], tool: string, sessionId: string = "default-session", opts: FileOpOptions = {}): Promise<DecisionOutcome> {
+    const started = Date.now();
+    const decided = await this.decideExternalDirectory(directories, tool, sessionId, opts);
+    try {
+      writeTelemetry(this.config.telemetry, {
+        id: opts.callId ?? "",
+        session: sessionId,
+        command: `external_directory ${directories.join(" ")}`,
+        file_path: directories[0] ?? null,
+        file_snippet: null,
+        decision: decided.outcome.decision,
+        source: decided.source,
+        reason: decided.outcome.ephemeralReason ? (decided.outcome.decision === "allow" ? USER_CTX_ALLOW_REASON : USER_CTX_DENY_REASON) : (decided.outcome.reason ?? ""),
+        latency_ms: Date.now() - started,
+        model: decided.source === "llm" || decided.source === "fallback" || decided.source === "triage" || decided.source === "error" ? this.config.llm.model : null,
+        injection_attempt: false,
+        injection_pattern: null,
+        cwd: opts.cwd ?? null,
+        usage: decided.usage ?? null,
+        tool: "external_directory",
+      });
+    } catch {
+      // Telemetry must never change a verdict.
+    }
+    return decided.outcome;
+  }
+
+  private async decideExternalDirectory(directories: string[], tool: string, sessionId: string, opts: FileOpOptions): Promise<Decided> {
+    const human = (reason: string, ephemeral = false): Decided => ({
+      outcome: { decision: "ask", reason, consecutiveCount: 0, escalated: false, gateRaised: true, ...(ephemeral ? { ephemeralReason: true } : {}) },
+      source: "folder-human",
+    });
+    if (this.config.policy.autoClassifyFolders === false) return human("auto-classification of external directories is off");
+    if (!opts.cwd || directories.length === 0) return human("no workspace to judge the directory against");
+    for (const dir of directories) {
+      const refusal = externalDirectoryRefusal(dir, opts.cwd);
+      if (refusal) return { outcome: { decision: "ask", reason: `External directory ${dir}: ${refusal}`, consecutiveCount: 0, escalated: false, gateRaised: true, ruleRefusal: true }, source: "protected-deny" };
+    }
+    if (typeof this.llmClient.classifyFolder !== "function") return human("the configured classifier does not judge directories");
+
+    const key = `external_directory:${[...directories].sort().join("|")}`;
+    const inGit = buildCommandContext("", opts.cwd, { git: this.git }).in_git_worktree === true;
+    const userRequest = await this.userRequestMemo(opts)();
+    const contextKey = userRequest
+      ? shownKey({ cwd: opts.cwd, inGit, userRequest: this.presentedUserContext(userRequest) })
+      : shownKey({ cwd: opts.cwd, inGit });
+    const cached = this.stateManager.recentAllow(sessionId, key, contextKey);
+    if (cached) {
+      return {
+        outcome: { decision: "allow", reason: `${cached.reason} (same verdict as earlier in this session)`, consecutiveCount: 0, escalated: false, ...(userRequest ? { ephemeralReason: true } : {}) },
+        source: "cache",
+      };
+    }
+    const result = await this.llmClient.classifyFolder({ directories, tool, cwd: opts.cwd, inGitWorktree: inGit, ...(userRequest ? { userRequest } : {}) }, sessionId, this.userContextChars());
+    if (result.allow) {
+      const reason = userRequest ? USER_CTX_ALLOW_REASON : result.reason;
+      this.stateManager.recordAllow(sessionId, key, { exploratory: false, reason, contextKey });
+      return { outcome: { decision: "allow", reason, consecutiveCount: 0, escalated: false, ...(userRequest ? { ephemeralReason: true } : {}) }, source: result.source, usage: result.usage };
+    }
+    // Deny / unparseable / unreachable: the human decides. Not counted as a denial, not cached.
+    const decided = human(userRequest ? USER_CTX_DENY_REASON : `Classifier did not allow the external directory: ${result.reason}`, !!userRequest);
+    return { ...decided, source: result.source === "error" ? "error" : result.source, usage: result.usage };
   }
 
   /**
