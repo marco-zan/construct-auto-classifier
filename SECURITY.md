@@ -23,7 +23,7 @@ The path is: fast rules, then upload/exfil check and self-protection, then the *
 | Case | Handling |
 | --- | --- |
 | Direct dump of a credential/secret file (`cat`, `head`, `base64`, `sudo cat`, …) | Hard-denied before the model; the user's request is never resolved or sent; command text is withheld from logs and telemetry. Always on; `policy.blockSecretDumps: false` disables it. |
-| Everything else, credential-touching commands included | Judged by the model with the bounded, redacted user request; file contents of credential files stay withheld; static allow/deny reasons; ordinary allow cache. |
+| Everything else, credential-touching commands included | Judged by the model with the bounded, redacted user request; existing credential files on disk referenced by shell commands stay withheld, while proposed write/edit/patch payloads are sent with best-effort secret redaction; static allow/deny reasons; ordinary allow cache. |
 
 This is stricter than the Claude Code baseline by design; all other credential handling (metadata-only credential edits, per-reference cache bypass, credential-write hard denies) was intentionally removed per user decision.
 

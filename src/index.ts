@@ -19,7 +19,6 @@ import { USER_CONTEXT_CHARS_DEFAULT, clampUserContextChars, formatUserRequestCon
 import { assessShellSecretRead } from "./rules/secret-read.js";
 import { VERSION } from "./version.js";
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig, DecisionOutcome, ClassificationResult, FileContext, GateFacts, UserRequestContext } from "./types.js";
 
