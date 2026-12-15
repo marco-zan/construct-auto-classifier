@@ -775,8 +775,8 @@ export class AutoClassifier {
     }
 
     // 1c. With user context on, a direct dump of a credential or secret file
-    // is refused outright, and a command that merely names one is judged
-    // without the user's request and never from the allow cache.
+    // is refused outright, and a command that merely names one is
+    // judged with the bounded redacted user's request and never from the allow cache.
     let visibleSecretReference = false;
     if (this.config.policy.includeUserContext) {
       let secretRead: { directDump: boolean; visibleSecretReference: boolean };
