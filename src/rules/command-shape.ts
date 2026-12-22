@@ -544,6 +544,23 @@ function parseSegment(text: string): Segment {
 }
 
 /**
+ * The segment with every redirect span cut out and re-parsed, so a redirect
+ * word (`2>&1`, `>log`, `&>/dev/null`) never becomes the verb or an argument.
+ * `text` stays the original: scans for `<file` and redirect targets read it.
+ */
+export function segmentWithoutRedirects(seg: Segment): Segment {
+  let text = seg.text;
+  let changed = false;
+  for (const r of scanRedirects(seg.text)) {
+    if (r.kind === "unparsed" && r.target === "" && /^[&|;]$/.test(r.op)) continue;
+    text = text.slice(0, r.start) + " ".repeat(r.end - r.start) + text.slice(r.end);
+    changed = true;
+  }
+  if (!changed) return seg;
+  return { ...parseSegment(text), text: seg.text };
+}
+
+/**
  * The program a verb word names: a path's last component (`/usr/bin/curl`,
  * `C:\Windows\System32\curl.exe`), a shell's escaping backslashes removed
  * (`\curl`, `c\url` both run curl), and a Windows `.exe` dropped.

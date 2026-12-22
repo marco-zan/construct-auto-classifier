@@ -1,5 +1,5 @@
 import path from "node:path";
-import { analyzeCommand, scanRedirects, unwrapSegment, type Segment } from "./command-shape.js";
+import { analyzeCommand, scanRedirects, segmentWithoutRedirects, unwrapSegment, type Segment } from "./command-shape.js";
 import { defaultGit, type GitRunner } from "../context/script-provenance.js";
 
 /**
@@ -93,6 +93,13 @@ function githubRepoForm(d: Destination): Destination | null {
   return m ? { host: "github.com", path: `/${m[1]}/${m[2]}${m[3] ?? ""}` } : null;
 }
 
+/** SSH-only endpoints of a sanctioned host: exact hosts, never a suffix match. */
+const SSH_ALIAS_HOSTS: Record<string, string> = {
+  "ssh.bitbucket.org": "bitbucket.org",
+  "altssh.bitbucket.org": "bitbucket.org",
+  "ssh.github.com": "github.com",
+};
+
 export function isSanctioned(d: Destination, entries: readonly SanctionedEntry[]): boolean {
   const host = d.host.toLowerCase().replace(/^\[|\]$/g, "");
   if (isLoopback(host)) return true;
@@ -100,6 +107,8 @@ export function isSanctioned(d: Destination, entries: readonly SanctionedEntry[]
   const forms: Destination[] = [{ host, path: rawPath }];
   const gh = githubRepoForm({ host, path: rawPath });
   if (gh) forms.push({ host: gh.host, path: gh.path?.toLowerCase() });
+  const alias = SSH_ALIAS_HOSTS[host];
+  if (alias) forms.push({ host: alias, path: rawPath });
   return forms.some((f) =>
     entries.some((e) => {
       switch (e.kind) {
@@ -474,7 +483,8 @@ export function walkSegments(command: string, startCwd: string | undefined): Wal
   let cwd = startCwd;
   const vars = new Map<string, string>();
   const out: WalkedSegment[] = [];
-  for (const seg of shape.segments) {
+  for (const rawSeg of shape.segments) {
+    const seg = segmentWithoutRedirects(rawSeg);
     const assigns = seg.verb === "export" ? seg.args : seg.verb === "" ? seg.words : [];
     if (assigns.length && assigns.every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w))) {
       for (const w of assigns) {
